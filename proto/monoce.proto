@@ -1,0 +1,376 @@
+syntax = "proto3";
+
+package monoce;
+
+// ============================================================================
+// Common types
+// ============================================================================
+
+message Cid {
+  uint32 version = 1;
+  string algo = 2;
+  string codec = 3;
+  bytes digest = 4;
+}
+
+message ChunkRef {
+  uint64 offset = 1;
+  uint64 length = 2;
+  Cid chunk_cid = 3;
+}
+
+message Manifest {
+  string object_type = 1;
+  uint64 object_size = 2;
+  uint64 chunk_size = 3;
+  repeated ChunkRef chunks = 4;
+  bytes merkle_root = 5;
+}
+
+// ============================================================================
+// Chunk Service - Data plane operations
+// ============================================================================
+
+service ChunkService {
+  // Upload a chunk to this node
+  rpc PutChunk(PutChunkRequest) returns (PutChunkResponse);
+  
+  // Download a chunk from this node
+  rpc GetChunk(GetChunkRequest) returns (GetChunkResponse);
+  
+  // Check if chunk exists
+  rpc HasChunk(HasChunkRequest) returns (HasChunkResponse);
+  
+  // Delete a chunk (called by GC)
+  rpc DeleteChunk(DeleteChunkRequest) returns (DeleteChunkResponse);
+  
+  // List all chunks on this node
+  rpc ListChunks(ListChunksRequest) returns (stream ListChunksResponse);
+  
+  // Replicate chunk to another node
+  rpc ReplicateChunk(ReplicateChunkRequest) returns (ReplicateChunkResponse);
+}
+
+message PutChunkRequest {
+  Cid cid = 1;
+  bytes data = 2;
+  string session_id = 3;
+}
+
+message PutChunkResponse {
+  bool success = 1;
+  uint64 stored_size = 2;
+  string error = 3;
+}
+
+message GetChunkRequest {
+  Cid cid = 1;
+}
+
+message GetChunkResponse {
+  bool found = 1;
+  bytes data = 2;
+  uint64 size = 3;
+}
+
+message HasChunkRequest {
+  Cid cid = 1;
+}
+
+message HasChunkResponse {
+  bool exists = 1;
+  uint64 size = 2;
+}
+
+message DeleteChunkRequest {
+  Cid cid = 1;
+}
+
+message DeleteChunkResponse {
+  bool deleted = 1;
+}
+
+message ListChunksRequest {
+  uint64 limit = 1;
+  bytes cursor = 2;
+}
+
+message ListChunksResponse {
+  Cid cid = 1;
+  uint64 size = 2;
+}
+
+message ReplicateChunkRequest {
+  Cid cid = 1;
+  string target_node_address = 2;
+}
+
+message ReplicateChunkResponse {
+  bool success = 1;
+  string error = 2;
+}
+
+// ============================================================================
+// Meta Service - Control plane operations
+// ============================================================================
+
+service MetaService {
+  // Allocate chunks for upload session
+  rpc AllocateChunks(AllocateChunksRequest) returns (AllocateChunksResponse);
+  
+  // Acknowledge replica stored
+  rpc AckReplica(AckReplicaRequest) returns (AckReplicaResponse);
+  
+  // Commit manifest
+  rpc CommitManifest(CommitManifestRequest) returns (CommitManifestResponse);
+  
+  // Get object manifest
+  rpc GetManifest(GetManifestRequest) returns (GetManifestResponse);
+  
+  // Update namespace
+  rpc UpdateNamespace(UpdateNamespaceRequest) returns (UpdateNamespaceResponse);
+  
+  // Resolve namespace path to CID
+  rpc ResolveNamespace(ResolveNamespaceRequest) returns (ResolveNamespaceResponse);
+  
+  // List namespace
+  rpc ListNamespace(ListNamespaceRequest) returns (ListNamespaceResponse);
+  
+  // Delete (tombstone)
+  rpc Delete(DeleteRequest) returns (DeleteResponse);
+  
+  // Get chunk locations
+  rpc GetChunkLocations(GetChunkLocationsRequest) returns (GetChunkLocationsResponse);
+}
+
+message AllocateChunksRequest {
+  string session_id = 1;
+  repeated ChunkAllocation chunks = 2;
+  uint32 replication_factor = 3;
+  uint64 ttl_ms = 4;
+}
+
+message ChunkAllocation {
+  Cid chunk_cid = 1;
+  uint64 size = 2;
+}
+
+message ChunkPlacement {
+  Cid chunk_cid = 1;
+  repeated string node_addresses = 2;
+  uint64 lease_expires_at = 3;
+}
+
+message AllocateChunksResponse {
+  string session_id = 1;
+  repeated ChunkPlacement placements = 2;
+}
+
+message AckReplicaRequest {
+  string session_id = 1;
+  Cid chunk_cid = 2;
+  string node_id = 3;
+  uint64 stored_size = 4;
+}
+
+message AckReplicaResponse {
+  bool accepted = 1;
+  string error = 2;
+}
+
+message CommitManifestRequest {
+  string session_id = 1;
+  Cid root_cid = 2;
+  uint64 size = 3;
+  uint32 chunk_count = 4;
+  repeated Cid chunk_cids = 5;
+}
+
+message CommitManifestResponse {
+  bool success = 1;
+  Cid root_cid = 2;
+  string error = 3;
+}
+
+message GetManifestRequest {
+  Cid root_cid = 1;
+}
+
+message GetManifestResponse {
+  bool found = 1;
+  Manifest manifest = 2;
+}
+
+message UpdateNamespaceRequest {
+  string path = 1;
+  Cid root_cid = 2;
+  uint64 expected_version = 3;
+  string mode = 4; // PUT, REPLACE, CREATE_ONLY
+}
+
+message UpdateNamespaceResponse {
+  bool success = 1;
+  uint64 version = 2;
+  string error = 3;
+}
+
+message ResolveNamespaceRequest {
+  string path = 1;
+}
+
+message ResolveNamespaceResponse {
+  bool found = 1;
+  Cid root_cid = 2;
+  uint64 version = 3;
+}
+
+message ListNamespaceRequest {
+  string prefix = 1;
+  uint64 limit = 2;
+  string cursor = 3;
+}
+
+message NamespaceEntry {
+  string path = 1;
+  Cid root_cid = 2;
+  uint64 version = 3;
+  uint64 updated_at = 4;
+}
+
+message ListNamespaceResponse {
+  repeated NamespaceEntry entries = 1;
+  string next_cursor = 2;
+}
+
+message DeleteRequest {
+  oneof target {
+    string path = 1;
+    Cid cid = 2;
+  }
+  bool hard_delete = 3;
+}
+
+message DeleteResponse {
+  bool success = 1;
+  string error = 2;
+}
+
+message GetChunkLocationsRequest {
+  repeated Cid chunk_cids = 1;
+}
+
+message ChunkLocation {
+  Cid chunk_cid = 1;
+  repeated string node_addresses = 2;
+  string status = 3;
+}
+
+message GetChunkLocationsResponse {
+  repeated ChunkLocation locations = 1;
+}
+
+// ============================================================================
+// Cluster Service - Cluster management
+// ============================================================================
+
+service ClusterService {
+  // Get cluster status
+  rpc GetClusterInfo(GetClusterInfoRequest) returns (GetClusterInfoResponse);
+  
+  // Join cluster
+  rpc JoinCluster(JoinClusterRequest) returns (JoinClusterResponse);
+  
+  // Leave cluster
+  rpc LeaveCluster(LeaveClusterRequest) returns (LeaveClusterResponse);
+  
+  // Node health check
+  rpc HealthCheck(HealthCheckRequest) returns (HealthCheckResponse);
+  
+  // Stream cluster events
+  rpc WatchCluster(WatchClusterRequest) returns (stream ClusterEvent);
+}
+
+message GetClusterInfoRequest {}
+
+message NodeInfo {
+  string node_id = 1;
+  string address = 2;
+  string role = 3;
+  string state = 4;
+  uint64 available_bytes = 5;
+  bool is_leader = 6;
+}
+
+message GetClusterInfoResponse {
+  string cluster_id = 1;
+  uint64 term = 2;
+  string leader_id = 3;
+  repeated NodeInfo members = 4;
+}
+
+message JoinClusterRequest {
+  string node_id = 1;
+  string address = 2;
+}
+
+message JoinClusterResponse {
+  bool accepted = 1;
+  string cluster_id = 2;
+  string error = 3;
+}
+
+message LeaveClusterRequest {
+  string node_id = 1;
+  bool graceful = 2;
+}
+
+message LeaveClusterResponse {
+  bool success = 1;
+}
+
+message HealthCheckRequest {
+  string node_id = 1;
+}
+
+message HealthCheckResponse {
+  bool healthy = 1;
+  string status = 2;
+  uint64 uptime_seconds = 3;
+}
+
+message WatchClusterRequest {
+  bool include_heartbeats = 1;
+}
+
+message ClusterEvent {
+  string event_type = 1;
+  uint64 timestamp = 2;
+  oneof payload {
+    NodeJoinedEvent node_joined = 3;
+    NodeLeftEvent node_left = 4;
+    LeaderChangedEvent leader_changed = 5;
+    RebalanceEvent rebalance = 6;
+  }
+}
+
+message NodeJoinedEvent {
+  string node_id = 1;
+  string address = 2;
+}
+
+message NodeLeftEvent {
+  string node_id = 1;
+  string reason = 2;
+}
+
+message LeaderChangedEvent {
+  string old_leader = 1;
+  string new_leader = 2;
+  uint64 term = 3;
+}
+
+message RebalanceEvent {
+  string phase = 1;
+  uint64 chunks_moved = 2;
+  uint64 chunks_remaining = 3;
+}

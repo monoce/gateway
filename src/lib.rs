@@ -4,3 +4,8 @@ pub mod handlers;
 pub mod streaming;
 
 pub use http::HttpGateway;
+pub use handlers::AppState;
+
+// Re-export gRPC server types
+pub use grpc::{ChunkServiceServer, MetaServiceServer, ClusterServiceServer};
+pub use grpc::{ChunkServiceImpl, MetaServiceImpl, ClusterServiceImpl};
