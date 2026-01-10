@@ -1,0 +1,23 @@
+[package]
+name = "monoce-gateway"
+description = "HTTP/gRPC API gateway for Monoce"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+monoce-common.workspace = true
+monoce-meta.workspace = true
+monoce-node.workspace = true
+monoce-placement.workspace = true
+tokio.workspace = true
+axum.workspace = true
+tonic.workspace = true
+prost.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+bytes.workspace = true
+async-stream = "0.3"
+tokio-stream = "0.1"
