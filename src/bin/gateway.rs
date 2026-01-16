@@ -1,4 +1,4 @@
-use monoce_gateway::{HttpGateway, AppState};
+use monoce_gateway::{HttpGateway, AppState, cluster::{health_check_loop, replication_loop}};
 use std::net::SocketAddr;
 use tracing_subscriber;
 
@@ -26,6 +26,24 @@ async fn main() -> anyhow::Result<()> {
 
     // Create app state
     let state = AppState::new(node_id, cluster_id);
+
+    // Spawn health check background task
+    let health_state = state.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            health_check_loop(&health_state).await;
+        }
+    });
+
+    // Spawn replication reconciliation background task
+    let replication_state = state.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            replication_loop(&replication_state).await;
+        }
+    });
 
     // Create and start gateway
     let gateway = HttpGateway::new(addr, state);

@@ -55,6 +55,7 @@ fn api_routes() -> Router<AppState> {
         .route("/chunks/{cid}", get(handlers::get_chunk))
         .route("/chunks/{cid}", put(handlers::put_chunk))
         .route("/chunks/{cid}/locations", get(handlers::get_chunk_locations))
+        .route("/chunks/{cid}/locations", post(handlers::register_chunk_location))
         
         // Cluster
         .route("/cluster", get(handlers::get_cluster))

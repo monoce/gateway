@@ -6,12 +6,30 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use monoce_common::{Cid, cid::Codec};
 use monoce_meta::{MetaStateMachine, namespace::NamespaceRecord};
 use monoce_node::store::{ChunkStore, MemoryChunkStore};
+
+// ============================================================================
+// Node Registry
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeRecord {
+    pub node_id: String,
+    pub address: String,
+    pub is_online: bool,
+    pub last_seen_ms: u64,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct NodeRegistry {
+    pub nodes: HashMap<String, NodeRecord>,
+}
 
 // ============================================================================
 // Application State
@@ -23,16 +41,70 @@ pub struct AppState {
     pub store: Arc<RwLock<MemoryChunkStore>>,
     pub node_id: String,
     pub cluster_id: String,
+    pub node_registry: Arc<RwLock<NodeRegistry>>,
+    pub chunk_locations: Arc<RwLock<HashMap<String, Vec<String>>>>,
 }
 
 impl AppState {
     pub fn new(node_id: String, cluster_id: String) -> Self {
+        let mut registry = NodeRegistry::default();
+
+        // Parse MONOCE_STORAGE_NODES env var
+        // Format: "node-1=http://127.0.0.1:9001,node-2=http://127.0.0.1:9002,node-3=http://127.0.0.1:9003"
+        if let Ok(nodes_env) = std::env::var("MONOCE_STORAGE_NODES") {
+            tracing::info!("Parsing storage nodes: {}", nodes_env);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+
+            for node_spec in nodes_env.split(',') {
+                let node_spec = node_spec.trim();
+                if node_spec.is_empty() {
+                    continue;
+                }
+                if let Some((storage_node_id, address)) = node_spec.split_once('=') {
+                    tracing::info!("Adding storage node: {} -> {}", storage_node_id, address);
+                    registry.nodes.insert(
+                        storage_node_id.to_string(),
+                        NodeRecord {
+                            node_id: storage_node_id.to_string(),
+                            address: address.to_string(),
+                            is_online: true,
+                            last_seen_ms: now,
+                        },
+                    );
+                }
+            }
+            tracing::info!("Loaded {} storage nodes", registry.nodes.len());
+        } else {
+            tracing::warn!("MONOCE_STORAGE_NODES not set, running in single-node mode");
+        }
+
         Self {
             meta: Arc::new(RwLock::new(MetaStateMachine::default())),
             store: Arc::new(RwLock::new(MemoryChunkStore::default())),
             node_id,
             cluster_id,
+            node_registry: Arc::new(RwLock::new(registry)),
+            chunk_locations: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+}
+
+pub async fn check_node_health(address: &str) -> bool {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .ok();
+    if let Some(client) = client {
+        client.get(format!("{}/health", address))
+            .send()
+            .await
+            .map(|r| r.status().is_success())
+            .unwrap_or(false)
+    } else {
+        false
     }
 }
 
@@ -218,22 +290,52 @@ pub async fn delete_object(
 // ============================================================================
 
 pub async fn create_session(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     Json(req): Json<AllocateChunksRequest>,
 ) -> (StatusCode, Json<AllocateChunksResponse>) {
     let session_id = uuid::Uuid::new_v4().to_string();
-    let _rf = req.replication_factor.unwrap_or(1);  // Default to 1 for local demo
+    let rf = req.replication_factor.unwrap_or(1) as usize;
     let ttl = req.ttl_ms.unwrap_or(300_000);
     let expires_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64 + ttl;
 
-    let placements: Vec<ChunkPlacement> = req.chunks.iter().map(|c| {
+    // Get list of online nodes from registry
+    let registry = state.node_registry.read().await;
+    let online_nodes: Vec<String> = registry
+        .nodes
+        .values()
+        .filter(|n| n.is_online)
+        .map(|n| n.address.clone())
+        .collect();
+    drop(registry);
+
+    let placements: Vec<ChunkPlacement> = req.chunks.iter().enumerate().map(|(idx, c)| {
+        let node_addresses = if online_nodes.is_empty() {
+            // Fall back to gateway address (single-node mode)
+            vec!["http://localhost:8080".to_string()]
+        } else {
+            // Round-robin selection of rf distinct nodes
+            let mut selected = Vec::with_capacity(rf);
+            for i in 0..rf {
+                let node_idx = (idx + i) % online_nodes.len();
+                let addr = &online_nodes[node_idx];
+                if !selected.contains(addr) {
+                    selected.push(addr.clone());
+                }
+            }
+            // If we couldn't get enough distinct nodes, just use what we have
+            if selected.is_empty() {
+                vec!["http://localhost:8080".to_string()]
+            } else {
+                selected
+            }
+        };
+
         ChunkPlacement {
             chunk_cid: c.cid.clone(),
-            // Use localhost:8080 (this gateway) as the storage node for demo
-            node_addresses: vec!["http://localhost:8080".to_string()],
+            node_addresses,
             lease_expires_at: expires_at,
         }
     }).collect();
@@ -407,9 +509,15 @@ pub async fn delete_namespace(
 // Chunk Handlers
 // ============================================================================
 
+#[derive(Debug, Deserialize)]
+pub struct PutChunkQuery {
+    pub node_id: Option<String>,
+}
+
 pub async fn put_chunk(
     State(state): State<AppState>,
     Path(cid_hex): Path<String>,
+    Query(query): Query<PutChunkQuery>,
     body: Bytes,
 ) -> impl IntoResponse {
     let computed_cid = Cid::from_bytes(&body, Codec::Chunk);
@@ -431,11 +539,34 @@ pub async fn put_chunk(
     
     let mut store = state.store.write().await;
     match store.put(chunk) {
-        Ok(_) => (StatusCode::CREATED, Json(json!({
-            "cid": cid_hex,
-            "size": size,
-            "status": "stored"
-        }))).into_response(),
+        Ok(_) => {
+            drop(store);
+
+            // Record chunk location
+            let node_address = if let Some(ref node_id) = query.node_id {
+                // Look up node address from registry
+                let registry = state.node_registry.read().await;
+                registry
+                    .nodes
+                    .get(node_id)
+                    .map(|n| n.address.clone())
+                    .unwrap_or_else(|| "http://localhost:8080".to_string())
+            } else {
+                "http://localhost:8080".to_string()
+            };
+
+            let mut locations = state.chunk_locations.write().await;
+            locations
+                .entry(cid_hex.clone())
+                .or_insert_with(Vec::new)
+                .push(node_address);
+
+            (StatusCode::CREATED, Json(json!({
+                "cid": cid_hex,
+                "size": size,
+                "status": "stored"
+            }))).into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({
             "error": e.to_string()
         }))).into_response(),
@@ -460,11 +591,45 @@ pub async fn get_chunk(
 }
 
 pub async fn get_chunk_locations(
-    State(_state): State<AppState>,
-    Path(_cid_hex): Path<String>,
+    State(state): State<AppState>,
+    Path(cid_hex): Path<String>,
 ) -> Json<Vec<String>> {
-    // For this demo, all chunks are stored locally on this gateway
-    Json(vec!["http://localhost:8080".to_string()])
+    let locations = state.chunk_locations.read().await;
+    let mut result = locations.get(&cid_hex).cloned().unwrap_or_default();
+
+    // Check if chunk is also stored locally
+    let store = state.store.read().await;
+    let is_stored_locally = store.list().iter().any(|cid| cid.to_hex() == cid_hex);
+    drop(store);
+
+    if is_stored_locally && !result.contains(&"http://localhost:8080".to_string()) {
+        result.push("http://localhost:8080".to_string());
+    }
+
+    // If no locations found, return empty
+    Json(result)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RegisterChunkLocationRequest {
+    pub node_address: String,
+}
+
+pub async fn register_chunk_location(
+    State(state): State<AppState>,
+    Path(cid_hex): Path<String>,
+    Json(req): Json<RegisterChunkLocationRequest>,
+) -> impl IntoResponse {
+    let mut locations = state.chunk_locations.write().await;
+    let addrs = locations.entry(cid_hex.clone()).or_insert_with(Vec::new);
+    if !addrs.contains(&req.node_address) {
+        addrs.push(req.node_address.clone());
+    }
+    (StatusCode::OK, Json(json!({
+        "cid": cid_hex,
+        "node_address": req.node_address,
+        "status": "registered"
+    })))
 }
 
 // ============================================================================
@@ -474,17 +639,33 @@ pub async fn get_chunk_locations(
 pub async fn get_cluster(
     State(state): State<AppState>,
 ) -> Json<ClusterInfo> {
+    let registry = state.node_registry.read().await;
+
+    // Start with this gateway node as leader
+    let mut members = vec![NodeInfo {
+        node_id: state.node_id.clone(),
+        address: "127.0.0.1:8080".to_string(),
+        role: "leader".to_string(),
+        state: "healthy".to_string(),
+        is_leader: true,
+    }];
+
+    // Add storage nodes from registry
+    for record in registry.nodes.values() {
+        members.push(NodeInfo {
+            node_id: record.node_id.clone(),
+            address: record.address.clone(),
+            role: "storage".to_string(),
+            state: if record.is_online { "healthy" } else { "offline" }.to_string(),
+            is_leader: false,
+        });
+    }
+
     Json(ClusterInfo {
         cluster_id: state.cluster_id.clone(),
         term: 1,
         leader_id: state.node_id.clone(),
-        members: vec![NodeInfo {
-            node_id: state.node_id.clone(),
-            address: "127.0.0.1:8080".to_string(),
-            role: "leader".to_string(),
-            state: "healthy".to_string(),
-            is_leader: true,
-        }],
+        members,
     })
 }
 

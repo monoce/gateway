@@ -2,6 +2,7 @@ pub mod http;
 pub mod grpc;
 pub mod handlers;
 pub mod streaming;
+pub mod cluster;
 
 pub use http::HttpGateway;
 pub use handlers::AppState;
