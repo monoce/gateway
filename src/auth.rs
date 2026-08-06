@@ -23,14 +23,31 @@ use axum::{
 };
 use monoce_security::{AccessControl, Permission};
 use monoce_security::acl::{AccessRule, RuleEffect};
+use percent_encoding::percent_decode_str;
 
 use crate::handlers::AppState;
 
-/// Maps an HTTP method onto the permission a caller must hold.
+/// The full path of the RAFT membership-change routes, as matched by the
+/// outer router (see `crate::http::HttpGateway::router` / `api_routes`):
+/// `require_auth` is layered on the un-nested `Router::new()`, so
+/// `request.uri().path()` carries the `/api/v1` prefix rather than the
+/// suffix `api_routes()` itself matches against.
+const RAFT_MEMBERS_PATH: &str = "/api/v1/raft/members";
+
+/// Maps an HTTP method (and, for the one route that needs it, the decoded
+/// path) onto the permission a caller must hold.
 ///
 /// Anything that is not a known read or delete is treated as a write. An
 /// unrecognised method must not fall through to the weakest permission.
-fn required_permission(method: &Method) -> Permission {
+///
+/// RAFT membership changes are carved out to `Admin` regardless of method: a
+/// mis-applied membership change is the split-brain scenario the RAFT effort
+/// exists to prevent, and it must not share a permission with routine
+/// uploads/deletes.
+fn required_permission(method: &Method, path: &str) -> Permission {
+    if path == RAFT_MEMBERS_PATH {
+        return Permission::Admin;
+    }
     match *method {
         Method::GET | Method::HEAD => Permission::Read,
         Method::DELETE => Permission::Delete,
@@ -134,7 +151,27 @@ pub async fn require_auth(State(state): State<AppState>, request: Request, next:
     };
 
     let method = request.method().clone();
-    let path = request.uri().path().to_string();
+    let raw_path = request.uri().path();
+
+    // The ACL must see the same path the handlers act on. Handlers receive
+    // axum's `Path(...)` extractor, which percent-decodes; `request.uri()`
+    // does not. Deciding authorization on the raw, still-encoded path lets a
+    // `Deny` rule like `/api/v1/namespace/secret/**` be bypassed by encoding
+    // one character of the protected segment — the ACL pattern no longer
+    // matches, but the handler decodes it back to the real, denied path.
+    let path = match percent_decode_str(raw_path).decode_utf8() {
+        Ok(decoded) => decoded.into_owned(),
+        Err(_) => {
+            tracing::debug!(%method, path = %raw_path, "Rejected request: path is not valid UTF-8 after percent-decoding");
+            return unauthorized();
+        }
+    };
+    // Defense in depth against a decoded traversal segment (e.g. an encoded
+    // `..`) reaching resource matching as something other than what it is.
+    if path.split('/').any(|seg| seg == "." || seg == "..") {
+        tracing::debug!(%method, %path, "Rejected request: path contains a traversal segment");
+        return unauthorized();
+    }
 
     if is_public(&method, &path) {
         return next.run(request).await;
@@ -156,7 +193,7 @@ pub async fn require_auth(State(state): State<AppState>, request: Request, next:
         }
     };
 
-    let permission = required_permission(&method);
+    let permission = required_permission(&method, &path);
     if !state.access_control.check(&claims.sub, &path, permission) {
         tracing::warn!(
             subject = %claims.sub,
@@ -373,8 +410,14 @@ mod tests {
             StatusCode::FORBIDDEN,
             "an unmapped method must require Write, not fall through to Read"
         );
-        assert_eq!(required_permission(&Method::PATCH), Permission::Write);
-        assert_eq!(required_permission(&Method::OPTIONS), Permission::Write);
+        assert_eq!(
+            required_permission(&Method::PATCH, "/api/v1/namespace/bucket/file.txt"),
+            Permission::Write
+        );
+        assert_eq!(
+            required_permission(&Method::OPTIONS, "/api/v1/namespace/bucket/file.txt"),
+            Permission::Write
+        );
     }
 
     /// The default grant has to cover the real route shapes, including the
@@ -456,6 +499,99 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert_eq!(bearer_token(&request), None);
+    }
+
+    /// ACL denying `secret` reads must still deny a percent-encoded form of
+    /// the same path — the ACL decision has to be made on the same string
+    /// the handler will actually serve.
+    #[tokio::test]
+    async fn encoded_denied_path_is_still_denied() {
+        let mut acl = AccessControl::new();
+        acl.add_rule(AccessRule {
+            subject: "*".to_string(),
+            resource_pattern: "/**".to_string(),
+            permissions: vec![Permission::Read, Permission::Write, Permission::Delete],
+            effect: RuleEffect::Allow,
+        });
+        acl.add_rule(AccessRule {
+            subject: "*".to_string(),
+            resource_pattern: "/api/v1/namespace/secret/**".to_string(),
+            permissions: vec![Permission::Read, Permission::Write, Permission::Delete],
+            effect: RuleEffect::Deny,
+        });
+        let state = state_with(acl);
+        let token = token_for(TEST_SECRET, "alice", now_secs() + 3600);
+
+        // "secret" with the 'e' percent-encoded (%65) — decodes to the same
+        // denied segment.
+        let status = send(
+            router(state),
+            "GET",
+            "/api/v1/namespace/s%65cret/passwords.txt",
+            Some(&format!("Bearer {token}")),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "an encoded form of a denied path must not bypass the ACL"
+        );
+    }
+
+    /// A decoded `..` segment must be rejected rather than handed to the ACL
+    /// or the handler, as defense in depth against a traversal reaching
+    /// resource matching disguised as something else.
+    #[tokio::test]
+    async fn encoded_traversal_segment_is_rejected() {
+        let state = state_with(default_access_control());
+        let token = token_for(TEST_SECRET, "alice", now_secs() + 3600);
+        let status = send(
+            router(state),
+            "GET",
+            "/api/v1/namespace/%2e%2e/secret",
+            Some(&format!("Bearer {token}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// RAFT membership changes require `Admin`, not the `Write`/`Delete` a
+    /// routine object upload or delete would need — a mis-applied membership
+    /// change is the split-brain scenario RAFT exists to prevent.
+    #[tokio::test]
+    async fn membership_route_requires_admin_permission() {
+        let write_only = state_with(acl_for(
+            "alice",
+            vec![Permission::Read, Permission::Write, Permission::Delete],
+        ));
+        let token = token_for(TEST_SECRET, "alice", now_secs() + 3600);
+        let status = send(
+            router(write_only),
+            "POST",
+            "/api/v1/raft/members",
+            Some(&format!("Bearer {token}")),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "Write must not be sufficient for a membership change"
+        );
+
+        let admin = state_with(acl_for("alice", vec![Permission::Admin]));
+        let token = token_for(TEST_SECRET, "alice", now_secs() + 3600);
+        let status = send(
+            router(admin),
+            "POST",
+            "/api/v1/raft/members",
+            Some(&format!("Bearer {token}")),
+        )
+        .await;
+        assert_ne!(
+            status,
+            StatusCode::FORBIDDEN,
+            "an Admin subject must pass authorization for the membership route"
+        );
     }
 
     #[test]

@@ -37,6 +37,10 @@ uuid.workspace = true
 hex.workspace = true
 reqwest = { version = "0.12", features = ["json"] }
 async-trait.workspace = true
+# Already resolved transitively (via reqwest/url/axum) at 2.3.2 per Cargo.lock;
+# added as a direct dep only to percent-decode request paths before ACL checks
+# in auth.rs, not for any new transitive weight.
+percent-encoding = "2"
 
 [dev-dependencies]
 tower = "0.5"
