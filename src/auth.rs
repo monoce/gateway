@@ -34,18 +34,36 @@ use crate::handlers::AppState;
 /// suffix `api_routes()` itself matches against.
 const RAFT_MEMBERS_PATH: &str = "/api/v1/raft/members";
 
+/// Every consensus route lives under this prefix. Kept with the trailing slash
+/// so it cannot match a sibling like `/api/v1/raftlog`.
+const RAFT_PATH_PREFIX: &str = "/api/v1/raft/";
+
 /// Maps an HTTP method (and, for the one route that needs it, the decoded
 /// path) onto the permission a caller must hold.
 ///
 /// Anything that is not a known read or delete is treated as a write. An
 /// unrecognised method must not fall through to the weakest permission.
 ///
-/// RAFT membership changes are carved out to `Admin` regardless of method: a
-/// mis-applied membership change is the split-brain scenario the RAFT effort
-/// exists to prevent, and it must not share a permission with routine
-/// uploads/deletes.
+/// The **whole** `/api/v1/raft/` surface is carved out to `Admin` regardless of
+/// method, not just membership changes.
+///
+/// Membership is the obvious case — a mis-applied change is the split-brain
+/// scenario the RAFT effort exists to prevent. But the consensus RPCs are
+/// strictly more dangerous than membership, and scoping the carve-out to the
+/// single members path left them at `Write`, the same permission as uploading a
+/// file. `install_snapshot` hands its body to `handle_install_snapshot`, which
+/// validates only a stale term and a checksum the *caller* computes, then
+/// restores the state machine and durably compacts the log: a `Write` subject
+/// could replace a gateway's entire metadata index with arbitrary content, at an
+/// arbitrary term, irreversibly. `append_entries` at an inflated term rewrites
+/// the committed log.
+///
+/// Matching on the `/api/v1/raft/` prefix rather than exact paths also means a
+/// consensus route added later is `Admin` by default rather than silently
+/// landing at `Write` — the same reasoning that puts `require_auth` on the whole
+/// router instead of per route.
 fn required_permission(method: &Method, path: &str) -> Permission {
-    if path == RAFT_MEMBERS_PATH {
+    if path == RAFT_MEMBERS_PATH || path.starts_with(RAFT_PATH_PREFIX) {
         return Permission::Admin;
     }
     match *method {
@@ -553,6 +571,41 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// The consensus RPCs need `Admin` too, not just `/raft/members`.
+    ///
+    /// They are strictly more dangerous than a membership change:
+    /// `install_snapshot` validates only a stale term and a checksum the caller
+    /// itself computes, then restores the state machine and compacts the log —
+    /// so a `Write` subject could replace a gateway's whole metadata index with
+    /// arbitrary content. CLAUDE.md's own example `ops` rule grants exactly
+    /// `Read`/`Write`/`Delete` on `/api/v1/**`, so it would have sufficed.
+    #[tokio::test]
+    async fn consensus_routes_require_admin_permission() {
+        for route in [
+            "/api/v1/raft/install_snapshot",
+            "/api/v1/raft/append_entries",
+            "/api/v1/raft/request_vote",
+        ] {
+            let write_only = state_with(acl_for(
+                "alice",
+                vec![Permission::Read, Permission::Write, Permission::Delete],
+            ));
+            let token = token_for(TEST_SECRET, "alice", now_secs() + 3600);
+            let status = send(
+                router(write_only),
+                "POST",
+                route,
+                Some(&format!("Bearer {token}")),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "Write must not be sufficient for {route}"
+            );
+        }
     }
 
     /// RAFT membership changes require `Admin`, not the `Write`/`Delete` a

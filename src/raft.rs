@@ -209,7 +209,28 @@ pub enum Appended {
 /// a leader (which every single-voter gateway permanently is) `last_applied ==
 /// last_index`, so measuring the gap *above* the snapshot point is always zero
 /// and compaction never fires at all.
+/// **Restricted to single-voter gateways** until the InstallSnapshot transport
+/// is fixed. Compacting is what makes a follower need a snapshot: once entries
+/// are discarded, a follower behind the compaction point can only be caught up
+/// by `InstallSnapshot`. That path cannot currently carry a real state machine.
+/// `InstallSnapshotRequest.data` is a plain `Vec<u8>` with no `serde_bytes`, so
+/// `serde_json` encodes it as an array of decimal integers — roughly 3-4 bytes
+/// on the wire per state byte, giving an effective ceiling near 2 MiB under the
+/// router's 8 MiB body limit. Past that the request is rejected with 413, the
+/// driver logs it at `debug` only, and the follower is stuck forever while the
+/// cluster looks healthy. `MetaStateMachine::snapshot()` also serialises
+/// `applied_commands`, which is never pruned, so the payload grows with lifetime
+/// write count regardless of how much data is stored.
+///
+/// A single voter has no followers, so it never sends `InstallSnapshot` and gets
+/// the bounded-log benefit with none of that risk. Lift this gate together with
+/// the body-limit fix (audit CORRECTNESS-05), not before — and note compaction
+/// currently has **zero** integration coverage: `test_raft_cluster.sh` never
+/// accumulates 1024 entries, so a green run says nothing about this path.
 pub fn should_compact(core: &GatewayRaft, snapshot_index: u64) -> bool {
+    if core.voters().len() > 1 {
+        return false;
+    }
     // `first_index()` is the oldest entry still retained, so `first_index - 1`
     // is the index compaction has already reached.
     let compacted_through = core.log().first_index().saturating_sub(1);
