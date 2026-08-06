@@ -13,19 +13,31 @@ async fn main() -> anyhow::Result<()> {
         .parse()
         .expect("Invalid bind address");
 
+    // Default differs from monoce-node's "node-1" on purpose: both used to
+    // default to the same ID, which made the gateway and a storage node show up
+    // as two identically-named rows in `monoce cluster` output.
     let node_id = std::env::var("MONOCE_NODE_ID")
-        .unwrap_or_else(|_| "node-1".to_string());
+        .unwrap_or_else(|_| "gateway-1".to_string());
 
     let cluster_id = std::env::var("MONOCE_CLUSTER_ID")
         .unwrap_or_else(|_| "cluster-1".to_string());
+
+    // Advertise the address we actually bind to. A wildcard bind (0.0.0.0) is
+    // not reachable as a URL, so fall back to loopback with the real port.
+    let self_url = if addr.ip().is_unspecified() {
+        format!("http://127.0.0.1:{}", addr.port())
+    } else {
+        format!("http://{}", addr)
+    };
 
     tracing::info!("Starting Monoce Gateway");
     tracing::info!("Node ID: {}", node_id);
     tracing::info!("Cluster ID: {}", cluster_id);
     tracing::info!("Listening on: {}", addr);
+    tracing::info!("Advertising self as: {}", self_url);
 
     // Create app state
-    let state = AppState::new(node_id, cluster_id);
+    let state = AppState::new(node_id, cluster_id, self_url);
 
     // Spawn health check background task
     let health_state = state.clone();

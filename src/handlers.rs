@@ -41,12 +41,16 @@ pub struct AppState {
     pub store: Arc<RwLock<MemoryChunkStore>>,
     pub node_id: String,
     pub cluster_id: String,
+    /// Address this gateway actually serves on, as an HTTP base URL
+    /// (e.g. `http://127.0.0.1:18080`). Reported in cluster membership and
+    /// used to advertise locally-held chunks.
+    pub self_url: String,
     pub node_registry: Arc<RwLock<NodeRegistry>>,
     pub chunk_locations: Arc<RwLock<HashMap<String, Vec<String>>>>,
 }
 
 impl AppState {
-    pub fn new(node_id: String, cluster_id: String) -> Self {
+    pub fn new(node_id: String, cluster_id: String, self_url: String) -> Self {
         let mut registry = NodeRegistry::default();
 
         // Parse MONOCE_STORAGE_NODES env var
@@ -86,6 +90,7 @@ impl AppState {
             store: Arc::new(RwLock::new(MemoryChunkStore::default())),
             node_id,
             cluster_id,
+            self_url,
             node_registry: Arc::new(RwLock::new(registry)),
             chunk_locations: Arc::new(RwLock::new(HashMap::new())),
         }
@@ -181,6 +186,14 @@ pub struct ChunkStatus {
     pub replicas: Vec<String>,
     pub status: String,
 }
+
+/// Term reported while the gateway runs as a standalone metadata authority.
+///
+/// `monoce-raft` exists but is not yet wired into the gateway, so no election
+/// has ever taken place and there is no real term to report. This placeholder
+/// keeps the wire format stable; replace it with `RaftNode::term` once
+/// consensus is actually driving the gateway.
+pub const SINGLE_NODE_TERM: u64 = 1;
 
 #[derive(Debug, Serialize)]
 pub struct ClusterInfo {
@@ -596,15 +609,33 @@ pub async fn get_chunk_locations(
 ) -> Json<Vec<String>> {
     let locations = state.chunk_locations.read().await;
     let mut result = locations.get(&cid_hex).cloned().unwrap_or_default();
+    drop(locations);
 
     // Check if chunk is also stored locally
     let store = state.store.read().await;
     let is_stored_locally = store.list().iter().any(|cid| cid.to_hex() == cid_hex);
     drop(store);
 
-    if is_stored_locally && !result.contains(&"http://localhost:8080".to_string()) {
-        result.push("http://localhost:8080".to_string());
+    if is_stored_locally && !result.contains(&state.self_url) {
+        result.push(state.self_url.clone());
     }
+
+    // Order replicas so that nodes the registry believes are online come first.
+    // Clients walk this list in order, so a replica on a node that failed its
+    // last health check must not be handed out ahead of a healthy one.
+    // Addresses we know nothing about (e.g. this gateway itself) are treated as
+    // online so they keep their place ahead of known-dead nodes.
+    let registry = state.node_registry.read().await;
+    let is_online = |address: &String| -> bool {
+        registry
+            .nodes
+            .values()
+            .find(|record| &record.address == address)
+            .is_none_or(|record| record.is_online)
+    };
+    // Stable partition preserves the existing relative order within each group.
+    result.sort_by_key(|address| !is_online(address));
+    drop(registry);
 
     // If no locations found, return empty
     Json(result)
@@ -613,6 +644,19 @@ pub async fn get_chunk_locations(
 #[derive(Debug, Deserialize)]
 pub struct RegisterChunkLocationRequest {
     pub node_address: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RegisterNodeRequest {
+    pub node_id: String,
+    pub address: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RegisterNodeResponse {
+    pub node_id: String,
+    pub cluster_id: String,
+    pub accepted: bool,
 }
 
 pub async fn register_chunk_location(
@@ -633,6 +677,71 @@ pub async fn register_chunk_location(
 }
 
 // ============================================================================
+// Node Registration Handlers
+// ============================================================================
+
+pub async fn register_node(
+    State(state): State<AppState>,
+    Json(req): Json<RegisterNodeRequest>,
+) -> (StatusCode, Json<RegisterNodeResponse>) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+
+    // A storage node sharing the gateway's ID renders `monoce cluster` output
+    // ambiguous (two rows, same name). Registration still succeeds so a node is
+    // never locked out by a naming choice, but the operator gets told.
+    if req.node_id == state.node_id {
+        tracing::warn!(
+            node_id = %req.node_id,
+            address = %req.address,
+            "Storage node registered with the same ID as this gateway; \
+             set MONOCE_NODE_ID to a distinct value to disambiguate cluster output"
+        );
+    }
+
+    let mut registry = state.node_registry.write().await;
+    let is_new = !registry.nodes.contains_key(&req.node_id);
+
+    if let Some(existing) = registry.nodes.get(&req.node_id)
+        && existing.address != req.address
+    {
+        tracing::warn!(
+            node_id = %req.node_id,
+            old_address = %existing.address,
+            new_address = %req.address,
+            "Node ID collision: two storage nodes registered under the same ID; \
+             the earlier address will be replaced"
+        );
+    }
+
+    registry.nodes.insert(
+        req.node_id.clone(),
+        NodeRecord {
+            node_id: req.node_id.clone(),
+            address: req.address.clone(),
+            is_online: true,
+            last_seen_ms: now,
+        },
+    );
+
+    if is_new {
+        tracing::info!(node_id = %req.node_id, address = %req.address, "New storage node registered");
+    } else {
+        tracing::debug!(node_id = %req.node_id, "Storage node re-registered (heartbeat)");
+    }
+
+    let status = if is_new { StatusCode::CREATED } else { StatusCode::OK };
+
+    (status, Json(RegisterNodeResponse {
+        node_id: req.node_id,
+        cluster_id: state.cluster_id.clone(),
+        accepted: true,
+    }))
+}
+
+// ============================================================================
 // Cluster Handlers
 // ============================================================================
 
@@ -644,7 +753,7 @@ pub async fn get_cluster(
     // Start with this gateway node as leader
     let mut members = vec![NodeInfo {
         node_id: state.node_id.clone(),
-        address: "127.0.0.1:8080".to_string(),
+        address: state.self_url.clone(),
         role: "leader".to_string(),
         state: "healthy".to_string(),
         is_leader: true,
@@ -663,7 +772,7 @@ pub async fn get_cluster(
 
     Json(ClusterInfo {
         cluster_id: state.cluster_id.clone(),
-        term: 1,
+        term: SINGLE_NODE_TERM,
         leader_id: state.node_id.clone(),
         members,
     })
@@ -720,9 +829,14 @@ mod tests {
 
     #[test]
     fn test_app_state_creation() {
-        let state = AppState::new("node-1".to_string(), "cluster-1".to_string());
-        assert_eq!(state.node_id, "node-1");
+        let state = AppState::new(
+            "gateway-1".to_string(),
+            "cluster-1".to_string(),
+            "http://127.0.0.1:18080".to_string(),
+        );
+        assert_eq!(state.node_id, "gateway-1");
         assert_eq!(state.cluster_id, "cluster-1");
+        assert_eq!(state.self_url, "http://127.0.0.1:18080");
     }
 
     #[test]

@@ -57,6 +57,9 @@ fn api_routes() -> Router<AppState> {
         .route("/chunks/{cid}/locations", get(handlers::get_chunk_locations))
         .route("/chunks/{cid}/locations", post(handlers::register_chunk_location))
         
+        // Nodes
+        .route("/nodes/register", post(handlers::register_node))
+
         // Cluster
         .route("/cluster", get(handlers::get_cluster))
 }
@@ -69,7 +72,11 @@ mod tests {
     use tower::ServiceExt;
 
     fn create_test_state() -> AppState {
-        AppState::new("test-node".to_string(), "test-cluster".to_string())
+        AppState::new(
+            "test-node".to_string(),
+            "test-cluster".to_string(),
+            "http://127.0.0.1:8080".to_string(),
+        )
     }
 
     #[tokio::test]
