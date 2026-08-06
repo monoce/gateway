@@ -327,7 +327,7 @@ pub async fn create_session(
     let placements: Vec<ChunkPlacement> = req.chunks.iter().enumerate().map(|(idx, c)| {
         let node_addresses = if online_nodes.is_empty() {
             // Fall back to gateway address (single-node mode)
-            vec!["http://localhost:8080".to_string()]
+            vec![state.self_url.clone()]
         } else {
             // Round-robin selection of rf distinct nodes
             let mut selected = Vec::with_capacity(rf);
@@ -340,7 +340,7 @@ pub async fn create_session(
             }
             // If we couldn't get enough distinct nodes, just use what we have
             if selected.is_empty() {
-                vec!["http://localhost:8080".to_string()]
+                vec![state.self_url.clone()]
             } else {
                 selected
             }
@@ -563,16 +563,19 @@ pub async fn put_chunk(
                     .nodes
                     .get(node_id)
                     .map(|n| n.address.clone())
-                    .unwrap_or_else(|| "http://localhost:8080".to_string())
+                    .unwrap_or_else(|| state.self_url.clone())
             } else {
-                "http://localhost:8080".to_string()
+                state.self_url.clone()
             };
 
             let mut locations = state.chunk_locations.write().await;
-            locations
-                .entry(cid_hex.clone())
-                .or_insert_with(Vec::new)
-                .push(node_address);
+            let addrs = locations.entry(cid_hex.clone()).or_default();
+            // Re-uploading a chunk to the same node must not duplicate the
+            // entry; clients walk this list in order and would retry the same
+            // node twice. Matches the guard in cluster.rs replication_loop.
+            if !addrs.contains(&node_address) {
+                addrs.push(node_address);
+            }
 
             (StatusCode::CREATED, Json(json!({
                 "cid": cid_hex,
@@ -826,6 +829,9 @@ pub async fn health_check() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
 
     #[test]
     fn test_app_state_creation() {
@@ -861,5 +867,103 @@ mod tests {
         let json = serde_json::to_string(&info).unwrap();
         assert!(json.contains("cluster-1"));
         assert!(json.contains("\"term\":5"));
+    }
+
+    /// With an empty node registry, create_session must advertise this
+    /// gateway's own bound address (state.self_url), not the previously
+    /// hardcoded loopback address that may not exist.
+    #[tokio::test]
+    async fn create_session_falls_back_to_self_url() {
+        let state = AppState::new(
+            "gateway-1".to_string(),
+            "cluster-1".to_string(),
+            "http://127.0.0.1:19999".to_string(),
+        );
+        // Force an empty registry regardless of MONOCE_STORAGE_NODES in the
+        // test environment, so the single-node fallback path is exercised.
+        state.node_registry.write().await.nodes.clear();
+
+        let gateway = crate::http::HttpGateway::new("127.0.0.1:0".parse().unwrap(), state);
+        let app = gateway.router();
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"chunks":[{"cid":"abc123","size":1024}]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let addresses = json["placements"][0]["node_addresses"]
+            .as_array()
+            .expect("placements[0].node_addresses should be an array");
+        assert!(
+            addresses
+                .iter()
+                .any(|a| a.as_str() == Some("http://127.0.0.1:19999")),
+            "fallback placement must advertise self_url, got {addresses:?}"
+        );
+        assert!(
+            !addresses
+                .iter()
+                .any(|a| a.as_str().is_some_and(|s| s.contains("localhost"))),
+            "placement must never contain the old hardcoded loopback address, got {addresses:?}"
+        );
+    }
+
+    /// Re-uploading the same chunk to the same node must not append a
+    /// duplicate entry to chunk_locations.
+    #[tokio::test]
+    async fn chunk_location_insert_is_idempotent() {
+        let state = AppState::new(
+            "gateway-1".to_string(),
+            "cluster-1".to_string(),
+            "http://127.0.0.1:19999".to_string(),
+        );
+        state.node_registry.write().await.nodes.clear();
+
+        let gateway =
+            crate::http::HttpGateway::new("127.0.0.1:0".parse().unwrap(), state.clone());
+        let app = gateway.router();
+
+        let payload = b"idempotent chunk payload";
+        let cid_hex = Cid::from_bytes(&payload[..], Codec::Chunk).to_hex();
+
+        // Upload the identical chunk twice with no node_id; both uploads
+        // resolve to the same node address (self_url).
+        for _ in 0..2 {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri(format!("/api/v1/chunks/{cid_hex}"))
+                        .body(Body::from(payload.to_vec()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED);
+        }
+
+        let locations = state.chunk_locations.read().await;
+        let addrs = locations
+            .get(&cid_hex)
+            .expect("upload must record a chunk location");
+        assert_eq!(
+            addrs.len(),
+            1,
+            "re-uploading the same chunk must not duplicate the location entry, got {addrs:?}"
+        );
+        assert_eq!(addrs[0], "http://127.0.0.1:19999");
     }
 }
