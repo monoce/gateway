@@ -92,22 +92,58 @@ pub async fn install_snapshot(
     State(state): State<AppState>,
     Json(req): Json<InstallSnapshotRequest>,
 ) -> axum::response::Response {
-    let mut raft = state.raft.write().await;
-    match raft.handle_install_snapshot(&req) {
-        Ok(resp) => Json(resp).into_response(),
+    // Scoped so the write guard is released before `persist`, which takes a
+    // read guard on the same lock and would otherwise deadlock.
+    let outcome = {
+        let mut raft = state.raft.write().await;
+        raft.handle_install_snapshot(&req)
+    };
+
+    let resp = match outcome {
+        Ok(resp) => resp,
         Err(e) => {
             tracing::error!(
                 leader = %req.leader_id,
                 last_included_index = req.last_included_index,
                 "install_snapshot rejected: {e}"
             );
-            (
+            return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({"error": "install_snapshot rejected"})),
             )
-                .into_response()
+                .into_response();
         }
+    };
+
+    // Snapshot the state machine to disk **before** acknowledging.
+    //
+    // `handle_install_snapshot` restores the state machine in memory and
+    // durably compacts the log, but writes no `gateway-state.json`. Those two
+    // facts together are a metadata-loss window: killed before the next
+    // periodic save, this node restarts with a persisted `last_applied` behind
+    // the log's compaction point, and `apply_committed` then *silently skips*
+    // every index in that gap because the entries were compacted away. The
+    // commands are permanently absent while the node believes it applied them
+    // — and it can go on to win an election and serve that state.
+    //
+    // Reachable only since compaction started firing at all; it was dead code
+    // before. A failure here is reported rather than swallowed: the leader
+    // retries, and an operator sees it. Answering `Ok` after failing to
+    // persist is the one outcome that loses data quietly.
+    if let Err(e) = state.persist().await {
+        tracing::error!(
+            leader = %req.leader_id,
+            last_included_index = req.last_included_index,
+            "installed snapshot could not be persisted: {e}"
+        );
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "install_snapshot not persisted"})),
+        )
+            .into_response();
     }
+
+    Json(resp).into_response()
 }
 
 /// `POST /api/v1/raft/members` — add a voter.

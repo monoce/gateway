@@ -125,8 +125,15 @@ async fn main() -> anyhow::Result<()> {
         // A voter with no configured address is a quorum member this gateway
         // can never reach — it counts against every majority and answers
         // nothing. Almost always a `MONOCE_RAFT_PEERS` that differs per node.
+        //
+        // Skip ourselves. `MONOCE_RAFT_PEERS` names the *other* gateways and
+        // `open` adds this node to the voter set, so the local id is routinely
+        // absent from `peers` — in exactly the two-voter configuration this
+        // check was added to support. Without the skip, the gateway logs at
+        // error severity that the gateway printing the message is unreachable.
+        let self_voter = state.raft.read().await.id();
         for voter in state.raft.read().await.voters() {
-            if !peers.contains_key(voter) {
+            if *voter != self_voter && !peers.contains_key(voter) {
                 tracing::error!(
                     voter = %voter,
                     "raft voter has no address in MONOCE_RAFT_PEERS — it is counted \

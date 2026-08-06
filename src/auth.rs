@@ -587,10 +587,20 @@ mod tests {
             Some(&format!("Bearer {token}")),
         )
         .await;
-        assert_ne!(
+        // 415, not 200: the request passed authorization and reached
+        // `add_member`, which rejected an empty body with no content-type.
+        //
+        // Asserted exactly rather than as `!= FORBIDDEN`, which would also pass
+        // on a 404 — and a 404 is precisely what a drifted route constant
+        // produces. This test's job is to catch that drift, so it has to
+        // distinguish "authorized and reached the handler" from "did not match
+        // any route at all".
+        assert_eq!(
             status,
-            StatusCode::FORBIDDEN,
-            "an Admin subject must pass authorization for the membership route"
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "an Admin subject must pass authorization and reach the membership \
+             handler; a 404 here means the route constant no longer matches a \
+             registered route"
         );
     }
 
