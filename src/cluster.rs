@@ -207,7 +207,14 @@ pub async fn replication_loop(state: &AppState) {
             chunk_cid, src_node, dest_node
         );
         
-        match replicate_chunk(&chunk_cid, &src_node, &dest_node).await {
+        match replicate_chunk(
+            &chunk_cid,
+            &src_node,
+            &dest_node,
+            state.node_auth_token.as_deref(),
+        )
+        .await
+        {
             Ok(_) => {
                 // Update chunk_locations after successful replication
                 {
@@ -230,18 +237,40 @@ pub async fn replication_loop(state: &AppState) {
     }
 }
 
-async fn replicate_chunk(cid: &str, src: &str, dest: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+/// Copies one chunk's bytes from one storage node to another.
+///
+/// `token`, when present, is sent as `Authorization: Bearer` on **both** legs.
+/// Both are needed: the node authenticates reads as well as writes, so a token
+/// on the `PUT` alone still fails at the `GET`.
+///
+/// The source fetch is status-checked before its body is read. Without that,
+/// a 401 body — a short error document, not chunk bytes — would be `PUT` to the
+/// destination under the real CID. The destination verifies the CID server-side
+/// and would reject it, but only after a pointless transfer, and the resulting
+/// error would name the *destination* while the actual fault was at the source.
+async fn replicate_chunk(
+    cid: &str,
+    src: &str,
+    dest: &str,
+    token: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let client = reqwest::Client::new();
-    
+
+    let authenticated = |req: reqwest::RequestBuilder| match token {
+        Some(t) => req.bearer_auth(t),
+        None => req,
+    };
+
     // Fetch from source
-    let data = client.get(format!("{}/api/v1/chunks/{}", src, cid))
+    let data = authenticated(client.get(format!("{}/api/v1/chunks/{}", src, cid)))
         .send()
         .await?
+        .error_for_status()?
         .bytes()
         .await?;
-    
+
     // Upload to destination
-    client.put(format!("{}/api/v1/chunks/{}", dest, cid))
+    authenticated(client.put(format!("{}/api/v1/chunks/{}", dest, cid)))
         .body(data)
         .send()
         .await?

@@ -22,7 +22,7 @@ use monoce_placement::{
     topology::{ClusterTopology, NodeInfo as PlacementNodeInfo},
 };
 use monoce_raft::{
-    Command,
+    Command, RaftLog,
     command::{
         AllocateChunksCmd, ChunkAlloc, CommitManifestCmd, DeleteMode, NamespaceMode, TombstoneCmd,
         TombstoneTarget, UpdateNamespaceCmd,
@@ -83,6 +83,47 @@ const COMMIT_TIMEOUT_MS: u64 = 10_000;
 /// Poll interval while waiting for commit. Well under a heartbeat, so it adds
 /// no meaningful latency to the common case.
 const COMMIT_POLL_MS: u64 = 2;
+
+/// Whether a mutation appended at (`index`, `term`) has resolved yet.
+///
+/// `None` means "still waiting". Factored out of [`AppState::submit`]'s poll
+/// loop so the decision can be tested without a live driver.
+///
+/// **The order of the two checks is the whole point.** Testing applied-ness
+/// first is unsound: a gateway partitioned after appending at `index` can have
+/// that slot overwritten by a new leader, then — as a follower — apply the
+/// *replacement* entry. `last_applied() >= index` is then true for a write that
+/// exists nowhere, and the client is told it succeeded. Leadership is checked
+/// first because a node that is still leader for the term it appended under
+/// cannot have had its own entry truncated: no other leader can exist in that
+/// term, and the term only ever increases.
+///
+/// The `term_at` check is the belt to that braces — the entry at `index` must
+/// still carry the term we appended under.
+fn commit_outcome(
+    raft: &GatewayRaft,
+    index: u64,
+    term: u64,
+) -> Option<crate::raft::Submitted> {
+    if !raft.is_leader() || raft.term() != term {
+        return Some(crate::raft::Submitted::NotLeader {
+            leader_id: raft.leader_id(),
+        });
+    }
+
+    if raft.last_applied() >= index {
+        // Compaction can retire the entry out from under us while we wait
+        // (`AppState::persist` runs on its own timer). Being covered by a
+        // snapshot is stronger evidence of durability than being in the log,
+        // and the leadership check above already rules out truncation, so this
+        // is `Applied` — not an indefinite wait ending in a spurious timeout.
+        if index < raft.log().first_index() || raft.log().term_at(index) == Some(term) {
+            return Some(crate::raft::Submitted::Applied);
+        }
+    }
+
+    None
+}
 
 /// The response a non-leader must give to a mutating request.
 ///
@@ -181,6 +222,17 @@ pub struct AppState {
     /// Authorization rules consulted by [`crate::auth::require_auth`]. Empty
     /// when authentication is disabled — it is never consulted in that case.
     pub access_control: Arc<AccessControl>,
+    /// Bearer token this gateway presents when it calls a **storage node**,
+    /// from `MONOCE_AUTH_TOKEN`.
+    ///
+    /// The replication loop copies chunk bytes node-to-node on its own
+    /// authority, with no client request to inherit a credential from. Since
+    /// the node data plane started enforcing authentication, a tokenless copy
+    /// is rejected with 401 — and the loop's failure is a log line, not a
+    /// client-visible error, so under-replication would accumulate silently.
+    /// `None` means no token was configured, which is correct against an
+    /// unsecured node and matches the permissive default everywhere else.
+    pub node_auth_token: Option<String>,
 }
 
 impl AppState {
@@ -298,6 +350,7 @@ impl AppState {
             // authentication on, via `with_auth`.
             token_validator: None,
             access_control: Arc::new(AccessControl::new()),
+            node_auth_token: None,
         }
     }
 
@@ -313,6 +366,19 @@ impl AppState {
     ) -> Self {
         self.token_validator = token_validator.map(Arc::new);
         self.access_control = Arc::new(access_control);
+        self
+    }
+
+    /// Sets the bearer token presented on gateway-initiated calls to storage
+    /// nodes (the replication loop's chunk copies).
+    ///
+    /// Kept separate from [`Self::with_auth`] because it is the mirror image:
+    /// `with_auth` decides who this gateway *accepts*, this decides what it
+    /// *presents* to a node. An empty or whitespace-only value is treated as
+    /// absent, so exporting the variable empty cannot produce an
+    /// `Authorization: Bearer ` header that every node rejects.
+    pub fn with_node_auth_token(mut self, token: Option<String>) -> Self {
+        self.node_auth_token = token.filter(|t| !t.trim().is_empty());
         self
     }
 
@@ -379,15 +445,8 @@ impl AppState {
         loop {
             {
                 let raft = self.raft.read().await;
-                if raft.last_applied() >= index {
-                    return Ok(crate::raft::Submitted::Applied);
-                }
-                // A term change means this entry was never committed under our
-                // leadership and cannot be assumed durable.
-                if !raft.is_leader() || raft.term() != term {
-                    return Ok(crate::raft::Submitted::NotLeader {
-                        leader_id: raft.leader_id(),
-                    });
+                if let Some(outcome) = commit_outcome(&raft, index, term) {
+                    return Ok(outcome);
                 }
             }
 
@@ -1227,12 +1286,23 @@ pub struct PutChunkQuery {
 /// nodes the session was told about rather than a second, unrelated choice.
 /// The target factor comes from the chunk map entry `AllocateChunks` wrote;
 /// a chunk with no entry (a direct PUT outside any session) gets 1.
-async fn placement_addresses(state: &AppState, chunk_cid: &Cid) -> Vec<String> {
+///
+/// Takes the hex and rebuilds the CID with [`parse_cid_from_hex`] rather than
+/// accepting a `Cid`: the chunk map is keyed by, and placement was computed
+/// from, CIDs that function produced — which always carry `Codec::Manifest`.
+/// `Cid`'s `Eq`/`Hash` cover the codec, so passing the `Codec::Chunk` CID that
+/// `put_chunk` verifies with misses the map entirely and silently degrades
+/// every upload to a single replica.
+async fn placement_addresses(state: &AppState, cid_hex: &str) -> Vec<String> {
+    let Ok(chunk_cid) = parse_cid_from_hex(cid_hex) else {
+        return Vec::new();
+    };
+
     let rf = {
         let raft = state.raft.read().await;
         raft.state_machine()
             .chunk_map
-            .get(chunk_cid)
+            .get(&chunk_cid)
             .map(|record| record.replicas_target)
             .unwrap_or(1)
     };
@@ -1266,7 +1336,7 @@ async fn placement_addresses(state: &AppState, chunk_cid: &Cid) -> Vec<String> {
     };
     let engine = PlacementEngine::new(topology, policy.clone());
     engine
-        .select_replicas(chunk_cid, rf, Some(&policy))
+        .select_replicas(&chunk_cid, rf, Some(&policy))
         .iter()
         .filter_map(|id| addr_by_id.get(id).cloned())
         .collect()
@@ -1315,7 +1385,7 @@ pub async fn put_chunk(
             // downloads would try them and fail, and the replication loop would
             // count them toward the target and never repair the shortfall.
             let mut stored_on: Vec<String> = Vec::new();
-            for address in placement_addresses(&state, &computed_cid).await {
+            for address in placement_addresses(&state, &cid_hex).await {
                 if address == state.self_url {
                     continue;
                 }
@@ -2657,6 +2727,61 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
+    /// A chunk PUT to the gateway must be forwarded to the nodes the session
+    /// placed it on, and to as many of them as the replication factor asked
+    /// for.
+    ///
+    /// The failure this guards against is silent: the chunk map is keyed by
+    /// `parse_cid_from_hex` CIDs (`Codec::Manifest`), so looking it up with the
+    /// `Codec::Chunk` CID `put_chunk` verifies with misses, falls back to a
+    /// target of 1, and quietly stores every upload on a single node while the
+    /// session response still advertises `rf` of them.
+    #[tokio::test]
+    async fn put_chunk_forwards_to_every_placement_node() {
+        let state = state_with_online_nodes(3).await;
+        let app = test_router(state.clone());
+        let payload = b"a chunk uploaded the way the dashboard uploads";
+        let cid = Cid::from_bytes(payload, Codec::Chunk).to_hex();
+
+        // Allocate with rf=2, exactly as `useUpload` does before transferring.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "chunks": [{"cid": cid, "size": payload.len()}],
+                            "replication_factor": 2
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let placed: Vec<String> = json_body(response).await["placements"][0]["node_addresses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(placed.len(), 2, "rf=2 must place on two nodes");
+
+        // The registry nodes are not real servers here, so the forwards fail and
+        // `stored_on` falls back to self_url. What matters is *which* nodes were
+        // attempted, and that is what `placement_addresses` decides.
+        let targets = placement_addresses(&state, &cid).await;
+
+        assert_eq!(
+            targets, placed,
+            "put_chunk must target exactly the nodes the session placed the chunk on"
+        );
+    }
+
     /// `chunks` was hardcoded empty, so a detail view had nothing to render.
     /// The replica list must follow the manifest's chunk order.
     #[tokio::test]
@@ -2726,5 +2851,149 @@ mod tests {
         assert_eq!(replicas[0]["chunk_cid"], chunk_cid.to_hex());
         assert_eq!(replicas[0]["status"], "available");
         assert_eq!(replicas[0]["nodes"], json!(["http://127.0.0.1:9001"]));
+    }
+
+    // ------------------------------------------------------------------
+    // `commit_outcome` — the decision `AppState::submit` polls on
+    // ------------------------------------------------------------------
+
+    /// A single-voter core, which is a leader from the moment it opens.
+    fn solo_raft() -> GatewayRaft {
+        crate::raft::open(
+            uuid::Uuid::new_v4(),
+            None,
+            MetaStateMachine::default(),
+            0,
+            std::collections::BTreeSet::new(),
+        )
+        .unwrap()
+    }
+
+    fn a_namespace_command() -> Command {
+        Command::UpdateNamespace(UpdateNamespaceCmd {
+            cmd_id: uuid::Uuid::new_v4(),
+            path: "/p/x.txt".to_string(),
+            expected_version: None,
+            new_root_cid: Cid::from_bytes(b"root", Codec::Manifest),
+            mode: NamespaceMode::Put,
+        })
+    }
+
+    /// The reordering must not break the case that matters most in practice:
+    /// a single-voter gateway, still leader in the term it appended under,
+    /// with the entry present. This must still be `Applied`.
+    #[test]
+    fn commit_outcome_is_applied_on_the_single_voter_happy_path() {
+        let mut core = solo_raft();
+        let crate::raft::Appended::At { index, term } =
+            crate::raft::append(&mut core, a_namespace_command()).unwrap()
+        else {
+            panic!("a fresh single voter is the leader and must accept the append");
+        };
+
+        assert!(core.last_applied() >= index, "a single voter applies immediately");
+        assert_eq!(
+            commit_outcome(&core, index, term),
+            Some(crate::raft::Submitted::Applied)
+        );
+    }
+
+    /// The bug this fix exists for. A gateway appends at `index`, is
+    /// partitioned, a new leader overwrites that slot, and this node — now a
+    /// follower — applies the *replacement*. `last_applied() >= index` is then
+    /// true for a write that exists nowhere, and the old code answered
+    /// `Applied`.
+    #[test]
+    fn commit_outcome_is_notleader_when_the_entry_was_truncated() {
+        let mut core = solo_raft();
+        let crate::raft::Appended::At { index, term } =
+            crate::raft::append(&mut core, a_namespace_command()).unwrap()
+        else {
+            panic!("expected the append to be accepted");
+        };
+
+        // A new leader at a higher term overwrites index `index` with a
+        // different entry and tells us it is committed.
+        let new_leader = uuid::Uuid::new_v4();
+        let replacement = monoce_raft::LogEntry {
+            index,
+            term: term + 1,
+            command: a_namespace_command(),
+        };
+        let resp = core
+            .handle_append_entries(&monoce_raft::rpc::AppendEntriesRequest {
+                term: term + 1,
+                leader_id: new_leader,
+                prev_log_index: index - 1,
+                prev_log_term: core.log().term_at(index - 1).unwrap(),
+                entries: vec![replacement],
+                leader_commit: index,
+            })
+            .unwrap();
+        assert!(resp.success, "the replacement must be accepted");
+
+        // The precondition for the bug: applied is at or past our index, so the
+        // old applied-first check would have returned `Applied`.
+        assert!(core.last_applied() >= index);
+        assert_eq!(core.log().term_at(index), Some(term + 1), "our entry is gone");
+
+        assert_eq!(
+            commit_outcome(&core, index, term),
+            Some(crate::raft::Submitted::NotLeader { leader_id: Some(new_leader) }),
+            "a write whose log slot was overwritten must never be reported as applied"
+        );
+    }
+
+    /// Isolates the `term_at` guard from the leadership guard: same node, same
+    /// term, still leader, but the entry at `index` is not the one we appended.
+    /// Unreachable in practice — which is the point, it is the belt to the
+    /// leadership check's braces — so the log is rewritten directly.
+    #[test]
+    fn commit_outcome_waits_when_the_entry_at_index_is_not_ours() {
+        let mut core = solo_raft();
+        let crate::raft::Appended::At { index, term } =
+            crate::raft::append(&mut core, a_namespace_command()).unwrap()
+        else {
+            panic!("expected the append to be accepted");
+        };
+
+        core.log_mut().truncate_after(index - 1).unwrap();
+        core.log_mut()
+            .append(monoce_raft::LogEntry {
+                index,
+                term: term + 7,
+                command: a_namespace_command(),
+            })
+            .unwrap();
+
+        assert!(core.is_leader() && core.term() == term);
+        assert!(core.last_applied() >= index);
+        assert_eq!(
+            commit_outcome(&core, index, term),
+            None,
+            "an entry carrying someone else's term is not our applied write"
+        );
+    }
+
+    /// Compaction (live from plan 013's Fix B onward) can retire the entry
+    /// while a submit is still polling. That must read as `Applied`, not as an
+    /// indefinite wait ending in a spurious 500.
+    #[test]
+    fn commit_outcome_is_applied_when_the_entry_was_compacted_away() {
+        let mut core = solo_raft();
+        let crate::raft::Appended::At { index, term } =
+            crate::raft::append(&mut core, a_namespace_command()).unwrap()
+        else {
+            panic!("expected the append to be accepted");
+        };
+
+        let applied = core.last_applied();
+        crate::raft::compact_through(&mut core, applied).unwrap();
+        assert!(index < core.log().first_index(), "the entry is no longer retained");
+
+        assert_eq!(
+            commit_outcome(&core, index, term),
+            Some(crate::raft::Submitted::Applied)
+        );
     }
 }

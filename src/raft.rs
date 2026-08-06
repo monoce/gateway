@@ -201,10 +201,19 @@ pub enum Appended {
     NotLeader { leader_id: Option<NodeId> },
 }
 
-/// Whether the log has grown far enough past `snapshot_index` to be worth
-/// compacting.
+/// Whether enough entries now sit *below* `snapshot_index` — and are therefore
+/// discardable — to be worth compacting.
+///
+/// Measures retained entries at or below the snapshot point, not entries above
+/// it. The difference is not cosmetic: the caller passes `last_applied`, and on
+/// a leader (which every single-voter gateway permanently is) `last_applied ==
+/// last_index`, so measuring the gap *above* the snapshot point is always zero
+/// and compaction never fires at all.
 pub fn should_compact(core: &GatewayRaft, snapshot_index: u64) -> bool {
-    core.log().last_index().saturating_sub(snapshot_index) >= COMPACTION_THRESHOLD
+    // `first_index()` is the oldest entry still retained, so `first_index - 1`
+    // is the index compaction has already reached.
+    let compacted_through = core.log().first_index().saturating_sub(1);
+    snapshot_index.saturating_sub(compacted_through) >= COMPACTION_THRESHOLD
 }
 
 /// Discards log entries a snapshot now covers.
@@ -446,17 +455,23 @@ mod tests {
         assert!(core.state_machine().namespace_index.contains_key("/p/kept.txt"));
     }
 
+    /// Uses the shape the only production caller uses: `AppState::persist`
+    /// passes `last_applied`, which on a leader equals `last_index`. The
+    /// previous version of this test passed a literal `0`, which is why a
+    /// `should_compact` that could never fire in production still passed it.
     #[test]
     fn should_compact_only_once_the_threshold_is_crossed() {
         let mut core = open_single(Uuid::new_v4(), None, MetaStateMachine::default(), 0).unwrap();
-        assert!(!should_compact(&core, 0), "an empty log is never worth compacting");
+        assert!(
+            !should_compact(&core, core.last_applied()),
+            "a log holding only the bootstrap no-op is never worth compacting"
+        );
 
         // Cheap commands: what is being measured is log length, not content.
         let root = cid("root");
-        // One index is already taken by the bootstrap no-op.
-        for _ in 0..COMPACTION_THRESHOLD - 2 {
+        let put = |core: &mut GatewayRaft| {
             append(
-                &mut core,
+                core,
                 Command::UpdateNamespace(UpdateNamespaceCmd {
                     cmd_id: Uuid::new_v4(),
                     path: "/p".to_string(),
@@ -466,24 +481,30 @@ mod tests {
                 }),
             )
             .unwrap();
+        };
+
+        // One index is already taken by the bootstrap no-op.
+        for _ in 0..COMPACTION_THRESHOLD - 2 {
+            put(&mut core);
         }
-        assert!(!should_compact(&core, 0), "one entry short must not trigger");
+        assert_eq!(core.last_applied(), core.log().last_index(), "a single voter applies its whole log");
+        assert!(
+            !should_compact(&core, core.last_applied()),
+            "one entry short must not trigger"
+        );
 
-        append(
-            &mut core,
-            Command::UpdateNamespace(UpdateNamespaceCmd {
-                cmd_id: Uuid::new_v4(),
-                path: "/p".to_string(),
-                expected_version: None,
-                new_root_cid: root,
-                mode: NamespaceMode::Put,
-            }),
-        )
-        .unwrap();
-        assert!(should_compact(&core, 0));
+        put(&mut core);
+        assert_eq!(core.log().last_index(), COMPACTION_THRESHOLD);
+        assert!(
+            should_compact(&core, core.last_applied()),
+            "the threshold entry must trigger compaction at the real call shape"
+        );
 
-        // And a recent snapshot resets the measurement.
-        assert!(!should_compact(&core, COMPACTION_THRESHOLD));
+        // And compacting resets the measurement: the entries are gone, so there
+        // is nothing left below the snapshot point to discard.
+        let applied = core.last_applied();
+        compact_through(&mut core, applied).unwrap();
+        assert!(!should_compact(&core, core.last_applied()));
     }
 
     #[test]

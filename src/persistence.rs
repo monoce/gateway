@@ -62,6 +62,16 @@ pub fn snapshot_path(data_dir: &Path) -> PathBuf {
     data_dir.join(SNAPSHOT_FILE)
 }
 
+/// Fsyncs a directory, making a `rename` into it durable.
+///
+/// The temp-write/`sync_all`/rename pattern below is only half of an atomic
+/// write: POSIX does not make the rename itself durable until the containing
+/// directory is synced, so after power loss the directory entry can still name
+/// the old file. Mirrors the same helper in `monoce-raft`.
+fn fsync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
 fn snapshot_tmp_path(data_dir: &Path) -> PathBuf {
     data_dir.join(SNAPSHOT_TMP_FILE)
 }
@@ -99,6 +109,7 @@ pub fn save(
     file.sync_all()?;
     drop(file);
     std::fs::rename(&tmp_path, snapshot_path(data_dir))?;
+    fsync_dir(data_dir)?;
 
     Ok(())
 }
@@ -178,6 +189,7 @@ pub fn save_chunk_locations(
     file.sync_all()?;
     drop(file);
     std::fs::rename(&tmp_path, locations_path(data_dir))?;
+    fsync_dir(data_dir)?;
 
     Ok(())
 }

@@ -84,20 +84,62 @@ async fn main() -> anyhow::Result<()> {
     // below needs to know whether peer requests will be challenged.
     let token_validator_configured = token_validator.is_some();
 
+    // One token serves two gateway-initiated callers: the RAFT driver talking
+    // to peer gateways, and the replication loop copying chunks to storage
+    // nodes. Read once here rather than inside the driver block below, which
+    // only runs for a multi-voter cluster — replication needs it regardless.
+    let auth_token = std::env::var("MONOCE_AUTH_TOKEN").ok();
+
     // Create app state
     let state = AppState::with_data_dir(node_id, cluster_id, self_url, data_dir)
-        .with_auth(token_validator, access_control);
+        .with_auth(token_validator, access_control)
+        .with_node_auth_token(auth_token.clone());
+
+    // The replication loop copies chunk bytes to storage nodes on its own
+    // authority. Nodes enforce authentication when they have a secret, and the
+    // loop reports failure only to the log, so a missing token here presents as
+    // chunks quietly never reaching their replication factor.
+    if token_validator_configured && state.node_auth_token.is_none() {
+        tracing::warn!(
+            "MONOCE_AUTH_SECRET is set but MONOCE_AUTH_TOKEN is not — chunk \
+             replication to storage nodes will be rejected with 401 and \
+             under-replicated chunks will never be repaired."
+        );
+    }
 
     // Spawn the RAFT driver, but only for a real cluster. A single voter has
     // nobody to talk to and already self-elected at startup; running a driver
     // would just burn a timer.
     //
-    // The token matters: the peer routes are behind `require_auth` like every
-    // other route, so against a secured gateway a driver without one would get
-    // 401 on every heartbeat and the cluster would never elect anyone.
-    if state.raft_peers.len() > 1 {
+    // The condition is the core's *effective* voter set, not the length of
+    // `MONOCE_RAFT_PEERS`. The two differ: the core adds this node to the
+    // configured set, and a persisted membership change can replace it
+    // entirely. Gating on `raft_peers.len() > 1` left real clusters inert —
+    // `MONOCE_RAFT_PEERS` naming exactly one *other* gateway is a two-voter
+    // cluster with a one-entry peer list, and with no driver it never
+    // campaigns, so every mutating request returns 503 forever.
+    let voter_count = state.raft.read().await.voters().len();
+    if voter_count > 1 {
         let peers: std::collections::HashMap<_, _> = (*state.raft_peers).clone();
-        let auth_token = std::env::var("MONOCE_AUTH_TOKEN").ok();
+
+        // A voter with no configured address is a quorum member this gateway
+        // can never reach — it counts against every majority and answers
+        // nothing. Almost always a `MONOCE_RAFT_PEERS` that differs per node.
+        for voter in state.raft.read().await.voters() {
+            if !peers.contains_key(voter) {
+                tracing::error!(
+                    voter = %voter,
+                    "raft voter has no address in MONOCE_RAFT_PEERS — it is counted \
+                     in every quorum and can never be reached. Every member must be \
+                     given the same peer list."
+                );
+            }
+        }
+
+        // The token matters: the peer routes are behind `require_auth` like
+        // every other route, so against a secured gateway a driver without one
+        // would get 401 on every heartbeat and the cluster would never elect
+        // anyone.
         if token_validator_configured && auth_token.is_none() {
             tracing::warn!(
                 "MONOCE_AUTH_SECRET is set but MONOCE_AUTH_TOKEN is not — RAFT peer \
@@ -106,7 +148,7 @@ async fn main() -> anyhow::Result<()> {
             );
         }
 
-        tracing::info!(voters = peers.len(), "starting RAFT driver");
+        tracing::info!(voters = voter_count, "starting RAFT driver");
         let network = std::sync::Arc::new(monoce_gateway::raft_rpc::HttpRaftNetwork::new(
             peers,
             auth_token,
