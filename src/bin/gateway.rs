@@ -47,8 +47,14 @@ async fn main() -> anyhow::Result<()> {
     // the validator — it is never logged, and there is deliberately no
     // hardcoded fallback: a committed default would look secure while being
     // worse than no auth at all.
+    // An empty or whitespace-only value counts as unset. Otherwise
+    // `MONOCE_AUTH_SECRET=""` builds a validator over a zero-length HMAC key —
+    // a gateway that enforces authentication against a key anyone can guess,
+    // while the *node* (which does filter it) sits wide open beside it, and
+    // neither one's "unauthenticated" warning fires.
     let token_validator = std::env::var("MONOCE_AUTH_SECRET")
         .ok()
+        .filter(|secret| !secret.trim().is_empty())
         .map(|secret| TokenValidator::new(secret.into_bytes()));
 
     if token_validator.is_none() {
@@ -84,26 +90,65 @@ async fn main() -> anyhow::Result<()> {
     // below needs to know whether peer requests will be challenged.
     let token_validator_configured = token_validator.is_some();
 
-    // One token serves two gateway-initiated callers: the RAFT driver talking
-    // to peer gateways, and the replication loop copying chunks to storage
-    // nodes. Read once here rather than inside the driver block below, which
-    // only runs for a multi-voter cluster — replication needs it regardless.
+    // The gateway makes two kinds of outbound authenticated call, and they want
+    // *different* credentials.
+    //
+    // `MONOCE_AUTH_TOKEN` goes to peer gateways for RAFT. Those routes now
+    // require `Admin`, so it is the most privileged credential this process
+    // holds. `MONOCE_NODE_AUTH_TOKEN` goes to storage nodes for replication.
+    //
+    // Sending one token to both is a lateral-movement path: storage-node
+    // addresses are attacker-registrable, so a hostile node harvests whatever
+    // the replication loop presents — and if that is the RAFT token, the
+    // attacker gains an `Admin`-capable credential at *every peer gateway*,
+    // including `/api/v1/raft/members`. Minting a separate, less privileged
+    // token for nodes confines the damage to the node data plane.
+    //
+    // It falls back to `MONOCE_AUTH_TOKEN` so replication keeps working for
+    // anyone who has not split them yet, with a warning when that fallback
+    // actually carries the escalation (a real cluster).
     let auth_token = std::env::var("MONOCE_AUTH_TOKEN").ok();
+    let node_auth_token = std::env::var("MONOCE_NODE_AUTH_TOKEN")
+        .ok()
+        .filter(|t| !t.trim().is_empty());
+    let node_token_is_raft_token = node_auth_token.is_none();
 
     // Create app state
     let state = AppState::with_data_dir(node_id, cluster_id, self_url, data_dir)
         .with_auth(token_validator, access_control)
-        .with_node_auth_token(auth_token.clone());
+        .with_node_auth_token(node_auth_token.or_else(|| auth_token.clone()));
 
     // The replication loop copies chunk bytes to storage nodes on its own
     // authority. Nodes enforce authentication when they have a secret, and the
     // loop reports failure only to the log, so a missing token here presents as
     // chunks quietly never reaching their replication factor.
+    //
+    // Printed to stderr unconditionally, not via `tracing::warn!`: the gateway
+    // uses `tracing_subscriber::fmt::init()`, which honours `RUST_LOG`, so with
+    // it unset the process logs nothing at all (gotcha 14). This is precisely
+    // the diagnostic that identifies silently under-replicated data — it must
+    // not itself be silent in a default deployment.
     if token_validator_configured && state.node_auth_token.is_none() {
-        tracing::warn!(
-            "MONOCE_AUTH_SECRET is set but MONOCE_AUTH_TOKEN is not — chunk \
-             replication to storage nodes will be rejected with 401 and \
-             under-replicated chunks will never be repaired."
+        eprintln!(
+            "WARNING: MONOCE_AUTH_SECRET is set but neither MONOCE_NODE_AUTH_TOKEN \
+             nor MONOCE_AUTH_TOKEN is — chunk replication to storage nodes will be \
+             rejected with 401 and under-replicated chunks will never be repaired."
+        );
+    }
+
+    // Only worth saying for a real cluster: with one voter there are no peers to
+    // move laterally to, so reusing the token costs nothing.
+    if token_validator_configured
+        && node_token_is_raft_token
+        && state.node_auth_token.is_some()
+        && state.raft_peers.len() > 1
+    {
+        eprintln!(
+            "WARNING: MONOCE_NODE_AUTH_TOKEN is not set, so the RAFT peer token is \
+             also being sent to storage nodes. Node addresses are registrable, and \
+             the RAFT routes require Admin — a hostile node would gain an \
+             Admin-capable credential at every peer gateway. Set \
+             MONOCE_NODE_AUTH_TOKEN to a separate, less privileged token."
         );
     }
 
