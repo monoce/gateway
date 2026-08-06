@@ -17,7 +17,9 @@ tonic-build = "0.12"
 monoce-common.workspace = true
 monoce-meta.workspace = true
 monoce-node.workspace = true
+monoce-raft.workspace = true
 monoce-placement.workspace = true
+monoce-security.workspace = true
 tokio.workspace = true
 axum.workspace = true
 tonic.workspace = true
@@ -34,7 +36,9 @@ tokio-stream = "0.1"
 uuid.workspace = true
 hex.workspace = true
 reqwest = { version = "0.12", features = ["json"] }
+async-trait.workspace = true
 
 [dev-dependencies]
 tower = "0.5"
 axum-test = "16"
+tempfile.workspace = true

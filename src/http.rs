@@ -22,6 +22,14 @@ impl HttpGateway {
             .route("/health", get(handlers::health_check))
             .nest("/api/v1", api_routes())
             .layer(DefaultBodyLimit::max(8 * 1024 * 1024)) // 8 MiB limit for chunks
+            // Added last, so it is the outermost layer: an unauthenticated
+            // request is rejected before its body is read or any handler runs.
+            // Attaching it to the whole router rather than per-route means a
+            // route added later is protected by default.
+            .layer(axum::middleware::from_fn_with_state(
+                self.state.clone(),
+                crate::auth::require_auth,
+            ))
             .with_state(self.state.clone())
     }
 
@@ -62,6 +70,17 @@ fn api_routes() -> Router<AppState> {
 
         // Cluster
         .route("/cluster", get(handlers::get_cluster))
+
+        // RAFT peer transport (Phase 2). Sits inside this nested router, so
+        // it inherits `require_auth` from the `.layer(...)` applied to the
+        // whole router in `HttpGateway::router` above — nothing extra is
+        // needed here to keep these routes authenticated.
+        .route("/raft/request_vote", post(crate::raft_rpc::request_vote))
+        .route("/raft/append_entries", post(crate::raft_rpc::append_entries))
+        .route("/raft/install_snapshot", post(crate::raft_rpc::install_snapshot))
+        // Membership changes. Behind the same auth layer as everything else.
+        .route("/raft/members", post(crate::raft_rpc::add_member))
+        .route("/raft/members", delete(crate::raft_rpc::remove_member))
 }
 
 #[cfg(test)]

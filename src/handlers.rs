@@ -7,12 +7,122 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-use monoce_common::{Cid, cid::Codec};
-use monoce_meta::{MetaStateMachine, namespace::NamespaceRecord};
+use monoce_common::{Cid, NodeId, cid::Codec};
+use monoce_meta::MetaStateMachine;
 use monoce_node::store::{ChunkStore, MemoryChunkStore};
+// `NodeInfo` is aliased because this module already exports its own `NodeInfo`
+// as part of the cluster-membership JSON payload.
+use monoce_placement::{
+    PlacementEngine,
+    policy::{PlacementPolicy, StorageClass},
+    topology::{ClusterTopology, NodeInfo as PlacementNodeInfo},
+};
+use monoce_raft::{
+    Command,
+    command::{
+        AllocateChunksCmd, ChunkAlloc, CommitManifestCmd, DeleteMode, NamespaceMode, TombstoneCmd,
+        TombstoneTarget, UpdateNamespaceCmd,
+    },
+};
+use crate::raft::GatewayRaft;
+use monoce_security::{AccessControl, TokenValidator};
+
+/// Stable synthetic `NodeId` for a registry node.
+///
+/// The placement engine keys on `NodeId` (a `Uuid`), but registry nodes
+/// identify themselves with a free-form string from `MONOCE_NODE_ID` (e.g.
+/// `"node-1"`) that cannot be parsed as a UUID. UUIDv5 is a pure function of
+/// the name, so a node keeps the same placement identity across gateway
+/// restarts — which is what makes rendezvous hashing produce stable placement.
+pub fn synthetic_node_id(node_id: &str) -> NodeId {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, node_id.as_bytes())
+}
+
+/// Parses `MONOCE_RAFT_PEERS` (`name=url,name=url,...`) into RAFT identities.
+///
+/// The value lists the **whole voter set including this gateway**, so every
+/// node can be configured identically — a set that differs per node is the
+/// classic way to end up with two disjoint majorities.
+///
+/// Names are mapped through [`synthetic_node_id`], the same function the
+/// gateway uses for its own identity, so a peer's id matches what that peer
+/// calls itself. Malformed entries are skipped with a warning rather than
+/// failing startup: losing one peer degrades availability, while refusing to
+/// boot removes a voter outright.
+fn parse_raft_peers(spec: Option<&str>) -> HashMap<NodeId, String> {
+    let mut peers = HashMap::new();
+    let Some(spec) = spec else {
+        return peers;
+    };
+
+    for entry in spec.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        match entry.split_once('=') {
+            Some((name, url)) if !name.trim().is_empty() && !url.trim().is_empty() => {
+                peers.insert(synthetic_node_id(name.trim()), url.trim().to_string());
+            }
+            _ => tracing::warn!(entry = %entry, "ignoring malformed MONOCE_RAFT_PEERS entry"),
+        }
+    }
+    peers
+}
+
+/// How long a mutation waits for its log entry to commit before giving up.
+///
+/// Generous relative to a heartbeat (50ms): a write should survive one election
+/// rather than fail the client. Exceeding it means quorum is genuinely gone.
+const COMMIT_TIMEOUT_MS: u64 = 10_000;
+
+/// Poll interval while waiting for commit. Well under a heartbeat, so it adds
+/// no meaningful latency to the common case.
+const COMMIT_POLL_MS: u64 = 2;
+
+/// The response a non-leader must give to a mutating request.
+///
+/// **307**, not 301/302: it is the only redirect that requires the client to
+/// keep the method and body. A 302 lets a client turn a `PUT` into a `GET`,
+/// which would silently drop the write and report success.
+///
+/// With no known leader — mid-election, or a leader absent from
+/// `MONOCE_RAFT_PEERS` — there is nowhere to point, so this returns 503 rather
+/// than inventing a destination. `Retry-After: 1` because an election resolves
+/// in well under a second.
+fn not_leader_response(
+    state: &AppState,
+    leader_id: Option<NodeId>,
+    request_path: &str,
+) -> axum::response::Response {
+    match state.leader_url(leader_id) {
+        Some(base) => {
+            let location = format!("{}{}", base.trim_end_matches('/'), request_path);
+            tracing::debug!(location = %location, "redirecting a mutation to the leader");
+            (
+                StatusCode::TEMPORARY_REDIRECT,
+                [(axum::http::header::LOCATION, location.clone())],
+                Json(json!({
+                    "error": "not the leader",
+                    "leader": location,
+                })),
+            )
+                .into_response()
+        }
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(axum::http::header::RETRY_AFTER, "1")],
+            Json(json!({
+                "error": "no known leader; the cluster is electing one",
+            })),
+        )
+            .into_response(),
+    }
+}
 
 // ============================================================================
 // Node Registry
@@ -37,7 +147,19 @@ pub struct NodeRegistry {
 
 #[derive(Clone)]
 pub struct AppState {
-    pub meta: Arc<RwLock<MetaStateMachine>>,
+    /// The metadata authority: a `MetaStateMachine` driven by a RAFT log.
+    ///
+    /// Reads go through `.read().await.state_machine()`; mutations must go
+    /// through `crate::raft::submit` so they are ordered and durable before the
+    /// handler answers. Mutating the state machine directly would produce state
+    /// no restart can reconstruct.
+    pub raft: Arc<RwLock<GatewayRaft>>,
+    /// RAFT peer gateways: `NodeId` -> base URL, from `MONOCE_RAFT_PEERS`.
+    /// Includes this node. Empty in single-gateway mode.
+    ///
+    /// Used both to reach peers and to turn a `leader_id` into the address a
+    /// client should be redirected to.
+    pub raft_peers: Arc<HashMap<NodeId, String>>,
     pub store: Arc<RwLock<MemoryChunkStore>>,
     pub node_id: String,
     pub cluster_id: String,
@@ -45,12 +167,33 @@ pub struct AppState {
     /// (e.g. `http://127.0.0.1:18080`). Reported in cluster membership and
     /// used to advertise locally-held chunks.
     pub self_url: String,
+    /// Directory holding the persisted gateway snapshot. `None` disables
+    /// persistence entirely (used by tests).
+    pub data_dir: Option<PathBuf>,
     pub node_registry: Arc<RwLock<NodeRegistry>>,
     pub chunk_locations: Arc<RwLock<HashMap<String, Vec<String>>>>,
+    /// JWT validator, from `MONOCE_AUTH_SECRET`. `None` disables authentication
+    /// entirely — intended only for local development.
+    ///
+    /// `TokenValidator` is not `Clone` and `AppState` is cloned per request, so
+    /// this is shared behind an `Arc`.
+    pub token_validator: Option<Arc<TokenValidator>>,
+    /// Authorization rules consulted by [`crate::auth::require_auth`]. Empty
+    /// when authentication is disabled — it is never consulted in that case.
+    pub access_control: Arc<AccessControl>,
 }
 
 impl AppState {
     pub fn new(node_id: String, cluster_id: String, self_url: String) -> Self {
+        Self::with_data_dir(node_id, cluster_id, self_url, None)
+    }
+
+    pub fn with_data_dir(
+        node_id: String,
+        cluster_id: String,
+        self_url: String,
+        data_dir: Option<PathBuf>,
+    ) -> Self {
         let mut registry = NodeRegistry::default();
 
         // Parse MONOCE_STORAGE_NODES env var
@@ -85,15 +228,203 @@ impl AppState {
             tracing::warn!("MONOCE_STORAGE_NODES not set, running in single-node mode");
         }
 
+        let (meta, chunk_locations, snapshot_index) = match data_dir.as_deref() {
+            Some(dir) => match crate::persistence::load(dir) {
+                Ok(Some((meta, locations, index))) => {
+                    tracing::info!(
+                        objects = meta.object_index.len(),
+                        chunks = locations.len(),
+                        snapshot_index = index,
+                        "Restored gateway state from snapshot"
+                    );
+                    (meta, locations, index)
+                }
+                Ok(None) => {
+                    tracing::info!("No existing gateway snapshot; starting empty");
+                    (MetaStateMachine::default(), HashMap::new(), 0)
+                }
+                // Refuse to silently start empty on a corrupt snapshot — that
+                // is indistinguishable from data loss to an operator, and the
+                // next periodic save would overwrite the recoverable file.
+                Err(e) => panic!(
+                    "failed to load gateway snapshot: {e}. \
+                     Move or repair the file to start with empty state."
+                ),
+            },
+            None => (MetaStateMachine::default(), HashMap::new(), 0),
+        };
+
+        // The gateway's RAFT identity must be stable across restarts, or a
+        // restarted gateway would be a different voter than the one that
+        // recorded the term. UUIDv5 over the configured node id gives that for
+        // free, the same way `synthetic_node_id` does for storage nodes.
+        let raft_node_id = synthetic_node_id(&node_id);
+        let raft_peers = parse_raft_peers(std::env::var("MONOCE_RAFT_PEERS").ok().as_deref());
+        let voters: std::collections::BTreeSet<NodeId> = raft_peers.keys().copied().collect();
+        if voters.len() > 1 {
+            tracing::info!(voters = voters.len(), "raft cluster mode");
+        }
+
+        let raft = match crate::raft::open(
+            raft_node_id,
+            data_dir.as_deref(),
+            meta,
+            snapshot_index,
+            voters,
+        ) {
+            Ok(core) => core,
+            // A gateway that cannot open its log has no durable write path.
+            // Serving reads from a half-restored state machine while silently
+            // dropping durability is the failure this whole plan exists to
+            // prevent, so refuse to start instead.
+            Err(e) => panic!(
+                "failed to open the raft log: {e}. \
+                 Move or repair MONOCE_GATEWAY_DATA_DIR to start with empty state."
+            ),
+        };
+
         Self {
-            meta: Arc::new(RwLock::new(MetaStateMachine::default())),
+            raft: Arc::new(RwLock::new(raft)),
+            raft_peers: Arc::new(raft_peers),
             store: Arc::new(RwLock::new(MemoryChunkStore::default())),
             node_id,
             cluster_id,
             self_url,
+            data_dir,
             node_registry: Arc::new(RwLock::new(registry)),
-            chunk_locations: Arc::new(RwLock::new(HashMap::new())),
+            chunk_locations: Arc::new(RwLock::new(chunk_locations)),
+            // Permissive by default: an unconfigured gateway keeps serving every
+            // existing client. `bin/gateway.rs` is the only place that turns
+            // authentication on, via `with_auth`.
+            token_validator: None,
+            access_control: Arc::new(AccessControl::new()),
         }
+    }
+
+    /// Enables authentication and authorization for this gateway.
+    ///
+    /// A `None` validator leaves the API open — that is the documented
+    /// development default, not an oversight. `access_control` is only ever
+    /// consulted once a token has validated.
+    pub fn with_auth(
+        mut self,
+        token_validator: Option<TokenValidator>,
+        access_control: AccessControl,
+    ) -> Self {
+        self.token_validator = token_validator.map(Arc::new);
+        self.access_control = Arc::new(access_control);
+        self
+    }
+
+    /// Snapshots current metadata to disk, then compacts the log it covers.
+    ///
+    /// No-op when persistence is disabled. Compaction happens *after* a
+    /// successful save and only up to the index that save recorded — discarding
+    /// log entries before the snapshot naming them is durable would lose them
+    /// outright.
+    ///
+    /// Takes the `raft` lock before `chunk_locations`, matching every other
+    /// call site. Reversing the two is the one ordering that can deadlock.
+    pub async fn persist(&self) -> anyhow::Result<()> {
+        let Some(dir) = self.data_dir.as_deref() else {
+            return Ok(());
+        };
+
+        let (applied, needs_compaction) = {
+            let raft = self.raft.read().await;
+            let locations = self.chunk_locations.read().await;
+            let applied = raft.last_applied();
+            crate::persistence::save(dir, raft.state_machine(), &locations, applied)?;
+            (applied, crate::raft::should_compact(&raft, applied))
+        };
+
+        if needs_compaction {
+            let mut raft = self.raft.write().await;
+            crate::raft::compact_through(&mut raft, applied)?;
+        }
+
+        Ok(())
+    }
+
+    /// Submits a metadata mutation through the log.
+    ///
+    /// `Ok(false)` means this gateway is not the leader and the caller must
+    /// refuse the request rather than apply it locally.
+    /// Submits a mutation and does not return until it is **committed and
+    /// applied**, so a client that gets a success can immediately read its own
+    /// write.
+    ///
+    /// Waiting is not optional. `append` returns as soon as the entry is in the
+    /// local log; in a multi-gateway cluster that entry is not committed until a
+    /// majority holds it, and a later leader may still overwrite it. Answering
+    /// on append alone produced exactly that bug: an upload session was
+    /// acknowledged and the very next request could not find it.
+    ///
+    /// Losing leadership while waiting yields `NotLeader` rather than success —
+    /// the entry may be about to be truncated, and reporting a write that then
+    /// vanishes is the failure this whole plan exists to prevent.
+    pub async fn submit(&self, command: Command) -> anyhow::Result<crate::raft::Submitted> {
+        let (index, term) = {
+            let mut raft = self.raft.write().await;
+            match crate::raft::append(&mut raft, command)? {
+                crate::raft::Appended::At { index, term } => (index, term),
+                crate::raft::Appended::NotLeader { leader_id } => {
+                    return Ok(crate::raft::Submitted::NotLeader { leader_id });
+                }
+            }
+        };
+
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(COMMIT_TIMEOUT_MS);
+        loop {
+            {
+                let raft = self.raft.read().await;
+                if raft.last_applied() >= index {
+                    return Ok(crate::raft::Submitted::Applied);
+                }
+                // A term change means this entry was never committed under our
+                // leadership and cannot be assumed durable.
+                if !raft.is_leader() || raft.term() != term {
+                    return Ok(crate::raft::Submitted::NotLeader {
+                        leader_id: raft.leader_id(),
+                    });
+                }
+            }
+
+            if std::time::Instant::now() >= deadline {
+                anyhow::bail!(
+                    "timed out waiting for log index {index} to commit; \
+                     the cluster may have lost quorum"
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(COMMIT_POLL_MS)).await;
+        }
+    }
+
+    /// Makes the current chunk-location map durable.
+    ///
+    /// Called after every change rather than left to the 5-second snapshot: a
+    /// gateway killed in between would recover its namespace and object indexes
+    /// from the RAFT log but forget where the chunks live, leaving objects that
+    /// resolve and cannot be downloaded. A failure here is logged rather than
+    /// surfaced — the location is already registered in memory and the next
+    /// write or periodic snapshot will retry — but it must not be silent.
+    pub async fn persist_chunk_locations(&self) {
+        let Some(dir) = self.data_dir.as_deref() else {
+            return;
+        };
+        let locations = self.chunk_locations.read().await;
+        if let Err(e) = crate::persistence::save_chunk_locations(dir, &locations) {
+            tracing::error!("failed to persist chunk locations: {e}");
+        }
+    }
+
+    /// Base URL of the current leader, if one is known and its address is
+    /// configured. `None` during an election, or for a leader missing from
+    /// `MONOCE_RAFT_PEERS` — in which case a redirect is impossible and the
+    /// caller must return 503 rather than invent a destination.
+    pub fn leader_url(&self, leader_id: Option<NodeId>) -> Option<String> {
+        self.raft_peers.get(&leader_id?).cloned()
     }
 }
 
@@ -173,27 +504,23 @@ pub struct ListQuery {
 
 #[derive(Debug, Serialize)]
 pub struct ObjectStatus {
-    pub cid: String,
+    pub root_cid: String,
     pub state: String,
     pub size: u64,
     pub chunk_count: u32,
-    pub chunks: Vec<ChunkStatus>,
+    /// Whether the manifest could be read. Without this, "this object has no
+    /// chunks" and "the manifest itself is unreachable" are the same empty
+    /// `replicas` list, and only one of them is a problem.
+    pub manifest_available: bool,
+    pub replicas: Vec<ChunkStatus>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct ChunkStatus {
-    pub cid: String,
-    pub replicas: Vec<String>,
+    pub chunk_cid: String,
+    pub nodes: Vec<String>,
     pub status: String,
 }
-
-/// Term reported while the gateway runs as a standalone metadata authority.
-///
-/// `monoce-raft` exists but is not yet wired into the gateway, so no election
-/// has ever taken place and there is no real term to report. This placeholder
-/// keeps the wire format stable; replace it with `RaftNode::term` once
-/// consensus is actually driving the gateway.
-pub const SINGLE_NODE_TERM: u64 = 1;
 
 #[derive(Debug, Serialize)]
 pub struct ClusterInfo {
@@ -220,11 +547,15 @@ pub async fn list_objects(
     State(state): State<AppState>,
     Query(query): Query<ListQuery>,
 ) -> Json<Value> {
-    let meta = state.meta.read().await;
+    let raft = state.raft.read().await;
+    let meta = raft.state_machine();
     let limit = query.limit.unwrap_or(100) as usize;
     
     let objects: Vec<Value> = meta.object_index
         .iter()
+        // Filter before `take`, not after: a page's worth of tombstones would
+        // otherwise fill the limit and hide every live object behind them.
+        .filter(|(_, record)| record.state != monoce_common::ObjectState::Deleted)
         .take(limit)
         .map(|(cid, record)| {
             json!({
@@ -243,7 +574,8 @@ pub async fn get_object(
     State(state): State<AppState>,
     Path(cid_hex): Path<String>,
 ) -> impl IntoResponse {
-    let meta = state.meta.read().await;
+    let raft = state.raft.read().await;
+    let meta = raft.state_machine();
     
     for (cid, record) in meta.object_index.iter() {
         if cid.to_hex() == cid_hex {
@@ -267,35 +599,108 @@ pub async fn get_object_status(
     State(state): State<AppState>,
     Path(cid_hex): Path<String>,
 ) -> impl IntoResponse {
-    let meta = state.meta.read().await;
-    
-    for (cid, record) in meta.object_index.iter() {
-        if cid.to_hex() == cid_hex {
-            let chunks: Vec<ChunkStatus> = vec![];
-            
-            return (StatusCode::OK, Json(ObjectStatus {
-                cid: cid.to_hex(),
-                state: format!("{:?}", record.state),
-                size: record.size,
-                chunk_count: record.chunk_count,
-                chunks,
-            })).into_response();
-        }
+    let found = {
+        let raft = state.raft.read().await;
+        raft.state_machine()
+            .object_index
+            .iter()
+            .find(|(cid, _)| cid.to_hex() == cid_hex)
+            .map(|(cid, record)| (cid.to_hex(), record.clone()))
+    };
+    // The guard is dropped deliberately before the I/O below. Reading the
+    // manifest can go to another node and block for the full 30s replica
+    // timeout, and every mutation on this gateway needs the raft write lock —
+    // holding a read guard across that fetch would stall all of them.
+
+    let Some((root_hex, record)) = found else {
+        return (StatusCode::NOT_FOUND, Json(json!({
+            "error": "object not found"
+        }))).into_response();
+    };
+
+    let manifest = read_chunk_bytes(&state, &record.manifest_cid.to_hex())
+        .await
+        .and_then(|bytes| serde_json::from_slice::<monoce_common::Manifest>(&bytes).ok());
+
+    let mut replicas = Vec::new();
+    for chunk_ref in manifest.iter().flat_map(|m| m.chunks.iter()) {
+        let chunk_hex = chunk_ref.chunk_cid.to_hex();
+        let nodes = chunk_locations_for(&state, &chunk_hex).await;
+        replicas.push(ChunkStatus {
+            // "missing" is the honest answer when nothing claims to hold a
+            // chunk: the object metadata says it exists but it is unreadable.
+            status: if nodes.is_empty() { "missing" } else { "available" }.to_string(),
+            chunk_cid: chunk_hex,
+            nodes,
+        });
     }
-    
-    (StatusCode::NOT_FOUND, Json(json!({
-        "error": "object not found"
-    }))).into_response()
+
+    (StatusCode::OK, Json(ObjectStatus {
+        root_cid: root_hex,
+        state: format!("{:?}", record.state),
+        size: record.size,
+        chunk_count: record.chunk_count,
+        manifest_available: manifest.is_some(),
+        replicas,
+    })).into_response()
 }
 
 pub async fn delete_object(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     Path(cid_hex): Path<String>,
-) -> Json<Value> {
-    Json(json!({
-        "cid": cid_hex,
-        "status": "deleted"
-    }))
+) -> axum::response::Response {
+    // Take the key *out of the index* rather than rebuilding it from the hex
+    // with `parse_cid_from_hex`: `Cid`'s `Eq`/`Hash` cover the codec, so a CID
+    // reconstructed with the wrong one is a different key and the tombstone
+    // would apply to nothing while still reporting success.
+    let target = {
+        let raft = state.raft.read().await;
+        raft.state_machine()
+            .object_index
+            .iter()
+            .find(|(cid, record)| {
+                cid.to_hex() == cid_hex && record.state != monoce_common::ObjectState::Deleted
+            })
+            .map(|(cid, _)| cid.clone())
+    };
+
+    let Some(target) = target else {
+        return (StatusCode::NOT_FOUND, Json(json!({
+            "error": "object not found",
+            "cid": cid_hex,
+        }))).into_response();
+    };
+
+    // `SoftDelete`, not `HardDeleteRequest`. A hard delete drops the record from
+    // `object_index` outright (`monoce-meta/src/state.rs:238`), which leaves
+    // every namespace path still pointing at an object nothing can describe and
+    // destroys the `version` monotonicity that CAS updates depend on. Nothing
+    // reclaims the chunks either — `monoce-node`'s GC is a pin table, not a
+    // reachability scan — so hard delete today is metadata loss with no space
+    // recovered. Soft delete flips the state to `Deleted`, which `list_objects`
+    // filters out.
+    let cmd = Command::Tombstone(TombstoneCmd {
+        cmd_id: uuid::Uuid::new_v4(),
+        target: TombstoneTarget::Object(target),
+        mode: DeleteMode::SoftDelete,
+    });
+
+    match state.submit(cmd).await {
+        Ok(crate::raft::Submitted::Applied) => (StatusCode::OK, Json(json!({
+            "cid": cid_hex,
+            "status": "deleted",
+        }))).into_response(),
+        Ok(crate::raft::Submitted::NotLeader { leader_id }) => {
+            not_leader_response(&state, leader_id, &format!("/api/v1/objects/{cid_hex}"))
+        }
+        Err(e) => {
+            tracing::error!(cid = %cid_hex, "object delete failed: {}", e);
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({
+                "error": "delete failed",
+                "cid": cid_hex,
+            }))).into_response()
+        }
+    }
 }
 
 // ============================================================================
@@ -305,8 +710,9 @@ pub async fn delete_object(
 pub async fn create_session(
     State(state): State<AppState>,
     Json(req): Json<AllocateChunksRequest>,
-) -> (StatusCode, Json<AllocateChunksResponse>) {
-    let session_id = uuid::Uuid::new_v4().to_string();
+) -> axum::response::Response {
+    let session_uuid = uuid::Uuid::new_v4();
+    let session_id = session_uuid.to_string();
     let rf = req.replication_factor.unwrap_or(1) as usize;
     let ttl = req.ttl_ms.unwrap_or(300_000);
     let expires_at = std::time::SystemTime::now()
@@ -314,35 +720,77 @@ pub async fn create_session(
         .unwrap()
         .as_millis() as u64 + ttl;
 
-    // Get list of online nodes from registry
-    let registry = state.node_registry.read().await;
-    let online_nodes: Vec<String> = registry
-        .nodes
-        .values()
-        .filter(|n| n.is_online)
-        .map(|n| n.address.clone())
-        .collect();
-    drop(registry);
+    // Snapshot the online nodes into a placement topology, plus a reverse map so
+    // the NodeIds the engine returns can be turned back into addresses. Take the
+    // read lock, copy, and drop it before doing any placement work.
+    let (topology, addr_by_id): (ClusterTopology, HashMap<NodeId, String>) = {
+        let registry = state.node_registry.read().await;
+        let mut topology = ClusterTopology::default();
+        let mut addr_by_id = HashMap::new();
+        for record in registry.nodes.values().filter(|n| n.is_online) {
+            let id = synthetic_node_id(&record.node_id);
+            topology.add_node(PlacementNodeInfo {
+                id,
+                address: record.address.clone(),
+                // The registry carries no topology metadata; nodes do not report
+                // region/zone/rack at registration time.
+                region: None,
+                zone: None,
+                rack: None,
+                weight: 1,
+                // Placeholder: nodes do not report capacity either. Claiming an
+                // equal (maximal) budget for everyone keeps placement uniform
+                // rather than accidentally starving a node we know nothing about.
+                available_bytes: u64::MAX,
+                is_healthy: true,
+            });
+            addr_by_id.insert(id, record.address.clone());
+        }
+        (topology, addr_by_id)
+    };
 
-    let placements: Vec<ChunkPlacement> = req.chunks.iter().enumerate().map(|(idx, c)| {
-        let node_addresses = if online_nodes.is_empty() {
-            // Fall back to gateway address (single-node mode)
-            vec![state.self_url.clone()]
-        } else {
-            // Round-robin selection of rf distinct nodes
-            let mut selected = Vec::with_capacity(rf);
-            for i in 0..rf {
-                let node_idx = (idx + i) % online_nodes.len();
-                let addr = &online_nodes[node_idx];
-                if !selected.contains(addr) {
-                    selected.push(addr.clone());
+    // No spread constraints: the registry has no rack/zone data to spread over,
+    // so SpreadAcrossRacks (the crate default) would be inert at best. Placement
+    // is by rendezvous hashing, which gives the same chunk the same nodes every
+    // time.
+    let policy = PlacementPolicy {
+        replication_factor: rf as u32,
+        min_replication_factor: 1,
+        storage_class: StorageClass::Hot,
+        constraints: vec![],
+    };
+    let engine = PlacementEngine::new(topology, policy.clone());
+
+    let placements: Vec<ChunkPlacement> = req.chunks.iter().map(|c| {
+        let node_addresses = match parse_cid_from_hex(&c.cid) {
+            Ok(chunk_cid) => {
+                let ids = engine.select_replicas(&chunk_cid, rf as u32, Some(&policy));
+                let addrs: Vec<String> = ids
+                    .iter()
+                    .filter_map(|id| addr_by_id.get(id).cloned())
+                    .collect();
+                if addrs.is_empty() {
+                    // Either the registry is empty (single-node mode) or the
+                    // engine could not place the chunk. Say so: silently
+                    // advertising the gateway itself hides placement failures.
+                    tracing::warn!(
+                        chunk_cid = %c.cid,
+                        online_nodes = addr_by_id.len(),
+                        "no placement available; falling back to gateway self_url"
+                    );
+                    vec![state.self_url.clone()]
+                } else {
+                    addrs
                 }
             }
-            // If we couldn't get enough distinct nodes, just use what we have
-            if selected.is_empty() {
+            // An unparseable CID cannot be placed by content hash; fall back so
+            // the session still returns something actionable.
+            Err(e) => {
+                tracing::warn!(
+                    chunk_cid = %c.cid,
+                    "unplaceable chunk CID ({e}); falling back to gateway self_url"
+                );
                 vec![state.self_url.clone()]
-            } else {
-                selected
             }
         };
 
@@ -353,33 +801,207 @@ pub async fn create_session(
         }
     }).collect();
 
+    // Record the session in the state machine. Without this the session does
+    // not exist server-side and commit has nothing to validate against.
+    let cmd = Command::AllocateChunks(AllocateChunksCmd {
+        cmd_id: uuid::Uuid::new_v4(),
+        session_id: session_uuid,
+        chunks: req
+            .chunks
+            .iter()
+            .filter_map(|c| {
+                // Skip chunks whose CID does not parse rather than failing the
+                // whole session; such a chunk simply cannot be committed later.
+                parse_cid_from_hex(&c.cid).ok().map(|chunk_cid| ChunkAlloc {
+                    chunk_cid,
+                    size: c.size,
+                })
+            })
+            .collect(),
+        replication_factor: rf as u32,
+        ttl_ms: ttl,
+    });
+
+    // The session must reach the log before the client is told where to upload.
+    // Returning placements for a session that was never recorded would send the
+    // client's bytes somewhere the commit path cannot later validate.
+    match state.submit(cmd).await {
+        Ok(crate::raft::Submitted::Applied) => {}
+        Ok(crate::raft::Submitted::NotLeader { leader_id }) => {
+            return not_leader_response(&state, leader_id, "/api/v1/sessions");
+        }
+        Err(e) => {
+            tracing::error!(session_id = %session_id, "failed to record upload session: {}", e);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "failed to record upload session"})),
+            )
+                .into_response();
+        }
+    }
+
     (StatusCode::CREATED, Json(AllocateChunksResponse {
         session_id,
         placements,
     }))
+        .into_response()
 }
 
 pub async fn commit_session(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     Path(session_id): Path<String>,
     Json(req): Json<CommitRequest>,
-) -> Json<Value> {
-    Json(json!({
-        "session_id": session_id,
-        "root_cid": req.root_cid,
-        "status": "committed"
-    }))
+) -> axum::response::Response {
+    let Ok(session_uuid) = uuid::Uuid::parse_str(&session_id) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid session_id", "session_id": session_id})),
+        )
+            .into_response();
+    };
+
+    let Ok(root_cid) = parse_cid_from_hex(&req.root_cid) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid root_cid", "root_cid": req.root_cid})),
+        )
+            .into_response();
+    };
+
+    // Read the session out from under the lock before submitting: validation
+    // needs the state machine, and the submit needs it mutably. The lock is
+    // held across both so the session cannot be committed twice concurrently.
+    let raft = state.raft.read().await;
+
+    let Some(session) = raft.state_machine().sessions.get(&session_uuid) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "unknown session", "session_id": session_id})),
+        )
+            .into_response();
+    };
+
+    // Every allocated chunk must have a confirmed replica before the object can
+    // be published; otherwise a fully-failed upload would report success.
+    let expected: Vec<Cid> = session.chunk_leases.keys().cloned().collect();
+    let locations = state.chunk_locations.read().await;
+    let missing: Vec<String> = expected
+        .iter()
+        .filter(|cid| {
+            locations
+                .get(&cid.to_hex())
+                .is_none_or(|addrs| addrs.is_empty())
+        })
+        .map(|cid| cid.to_hex())
+        .collect();
+    drop(locations);
+
+    if !missing.is_empty() {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "cannot commit: chunks have no confirmed replica",
+                "session_id": session_id,
+                "missing_chunks": missing.len(),
+                "example_missing": missing.first(),
+            })),
+        )
+            .into_response();
+    }
+
+    // What gets *published* is the manifest's own chunk list, not the session's.
+    // Since plan 005a the CLI allocates the manifest as the session's final
+    // chunk, so `expected` is the payload chunks plus the manifest; publishing
+    // its length would report N+1 chunks for an N-chunk object. `req.chunk_cids`
+    // is the manifest's list, so it excludes the manifest itself and keeps
+    // `size` and `chunk_count` consistent with each other.
+    //
+    // Order and duplicates are preserved deliberately: a file with repeated
+    // chunks must still sum to its true size, which de-duplicating through
+    // `chunk_leases` would break.
+    let committed: Vec<Cid> = req
+        .chunk_cids
+        .iter()
+        .filter_map(|hex| parse_cid_from_hex(hex).ok())
+        .collect();
+
+    // `CommitRequest` carries no size, and changing the wire format is out of
+    // scope, so recover it from the sizes the client declared at allocation.
+    let size: u64 = committed
+        .iter()
+        .filter_map(|cid| raft.state_machine().chunk_map.get(cid).map(|r| r.size))
+        .sum();
+
+    let cmd = Command::CommitManifest(CommitManifestCmd {
+        cmd_id: uuid::Uuid::new_v4(),
+        session_id: session_uuid,
+        root_cid,
+        size,
+        chunk_count: committed.len() as u32,
+        chunk_cids: committed,
+    });
+
+    // Release the read guard before taking the write guard. `RwLock` is not
+    // reentrant and upgrading in place would deadlock the handler.
+    drop(raft);
+
+    match state.submit(cmd).await {
+        Ok(crate::raft::Submitted::Applied) => (
+            StatusCode::OK,
+            Json(json!({
+                "session_id": session_id,
+                "root_cid": req.root_cid,
+                "status": "committed"
+            })),
+        )
+            .into_response(),
+        Ok(crate::raft::Submitted::NotLeader { leader_id }) => not_leader_response(
+            &state,
+            leader_id,
+            &format!("/api/v1/sessions/{session_id}/commit"),
+        ),
+        Err(e) => {
+            tracing::error!(session_id = %session_id, "commit failed: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "commit failed", "session_id": session_id})),
+            )
+                .into_response()
+        }
+    }
 }
 
 pub async fn get_session(
+    State(state): State<AppState>,
     Path(session_id): Path<String>,
-) -> Json<Value> {
-    Json(json!({
-        "session_id": session_id,
-        "state": "allocated",
-        "chunks_received": 0,
-        "chunks_total": 0
-    }))
+) -> (StatusCode, Json<Value>) {
+    let Ok(session_uuid) = uuid::Uuid::parse_str(&session_id) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid session_id"})));
+    };
+
+    let raft = state.raft.read().await;
+    let meta = raft.state_machine();
+    let Some(session) = meta.sessions.get(&session_uuid) else {
+        return (StatusCode::NOT_FOUND, Json(json!({"error": "unknown session"})));
+    };
+
+    let total = session.chunk_leases.len();
+    let locations = state.chunk_locations.read().await;
+    let received = session
+        .chunk_leases
+        .keys()
+        .filter(|cid| locations.get(&cid.to_hex()).is_some_and(|a| !a.is_empty()))
+        .count();
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "session_id": session_id,
+            "state": format!("{:?}", session.state).to_lowercase(),
+            "chunks_received": received,
+            "chunks_total": total
+        })),
+    )
 }
 
 // ============================================================================
@@ -388,11 +1010,16 @@ pub async fn get_session(
 
 pub async fn list_namespace(
     State(state): State<AppState>,
-    Path(path): Path<String>,
     Query(query): Query<ListQuery>,
 ) -> Json<Value> {
-    let meta = state.meta.read().await;
-    let prefix = query.prefix.unwrap_or(path);
+    // No `Path` extractor: this handler is mounted at `/namespace` (http.rs),
+    // which has no path parameter. Asking for one made axum reject every
+    // request with a `PathRejection` — a 500 on the only route that can list
+    // the namespace — before the body below ever ran. The prefix comes from the
+    // query string instead.
+    let raft = state.raft.read().await;
+    let meta = raft.state_machine();
+    let prefix = query.prefix.unwrap_or_default();
     let limit = query.limit.unwrap_or(100) as usize;
     
     let entries: Vec<NamespaceEntry> = meta.namespace_index
@@ -414,14 +1041,20 @@ pub async fn resolve_namespace(
     State(state): State<AppState>,
     Path(path): Path<String>,
 ) -> impl IntoResponse {
-    let meta = state.meta.read().await;
+    let raft = state.raft.read().await;
+    let meta = raft.state_machine();
 
     if let Some(record) = meta.namespace_index.get(&path) {
         if !record.deleted {
             #[derive(Serialize)]
             struct ResolveResponse {
                 path: String,
-                root_cid: Cid,
+                // Hex, not a serialised `Cid` struct. Every other route on this
+                // API emits a bare 64-char digest; this one used to emit
+                // `{version, algo, codec, digest:[..]}`, so a client could not
+                // use one decoder for both. The manifest document keeps the
+                // struct form — its bytes are what hash into the root CID.
+                root_cid: String,
                 version: u64,
                 #[serde(skip_serializing_if = "Vec::is_empty")]
                 children: Vec<serde_json::Value>,
@@ -429,7 +1062,7 @@ pub async fn resolve_namespace(
 
             return (StatusCode::OK, Json(ResolveResponse {
                 path: path.clone(),
-                root_cid: record.root_cid.clone(),
+                root_cid: record.root_cid.to_hex(),
                 version: record.version,
                 children: vec![],
             })).into_response();
@@ -447,11 +1080,8 @@ pub async fn update_namespace(
     Path(path): Path<String>,
     Json(req): Json<UpdateNamespaceRequest>,
 ) -> impl IntoResponse {
-    // Parse the CID from hex string
     let root_cid_hex = req.root_cid.clone();
 
-    // For simplicity in this demo, we'll parse the hex and create a CID
-    // In production, this would go through RAFT
     let root_cid = match parse_cid_from_hex(&root_cid_hex) {
         Ok(cid) => cid,
         Err(_) => {
@@ -461,34 +1091,60 @@ pub async fn update_namespace(
         }
     };
 
-    let mut meta = state.meta.write().await;
-
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
-
-    let version = meta.namespace_index
-        .get(&path)
-        .map(|r| r.version + 1)
-        .unwrap_or(1);
-
-    let record = NamespaceRecord {
-        path: path.clone(),
-        version,
-        root_cid,
-        deleted: false,
-        updated_at: now,
+    // `mode` is accepted on the wire; anything unrecognised is a plain Put,
+    // which is what the previous direct-write behaviour amounted to.
+    let mode = match req.mode.as_deref() {
+        Some("create_only") | Some("createonly") => NamespaceMode::CreateOnly,
+        Some("replace") => NamespaceMode::Replace,
+        _ => NamespaceMode::Put,
     };
 
-    meta.namespace_index.insert(path.clone(), record);
+    let cmd = Command::UpdateNamespace(UpdateNamespaceCmd {
+        cmd_id: uuid::Uuid::new_v4(),
+        path: path.clone(),
+        expected_version: req.expected_version,
+        new_root_cid: root_cid.clone(),
+        mode,
+    });
 
-    (StatusCode::OK, Json(json!({
-        "path": path,
-        "root_cid": root_cid_hex,
-        "version": version,
-        "status": "updated"
-    }))).into_response()
+    match state.submit(cmd).await {
+        Ok(crate::raft::Submitted::Applied) => {}
+        Ok(crate::raft::Submitted::NotLeader { leader_id }) => {
+            return not_leader_response(&state, leader_id, &format!("/api/v1/namespace/{path}"));
+        }
+        Err(e) => {
+            tracing::error!(path = %path, "namespace update failed: {}", e);
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({
+                "error": "namespace update failed",
+                "path": path,
+            }))).into_response();
+        }
+    }
+
+    // `MetaStateMachine::apply` *skips* an UpdateNamespace whose object is not
+    // committed, whose CreateOnly/Replace precondition fails, or whose CAS
+    // version does not match — it logs and returns Ok. Before this handler went
+    // through the log it wrote the index unconditionally, so it could publish a
+    // path pointing at an object that exists nowhere. Reporting "updated"
+    // regardless would keep that lie while adding a log entry, so read the
+    // result back and answer with what actually happened.
+    let raft = state.raft.read().await;
+    match raft.state_machine().namespace_index.get(&path) {
+        Some(record) if record.root_cid == root_cid && !record.deleted => {
+            (StatusCode::OK, Json(json!({
+                "path": path,
+                "root_cid": root_cid_hex,
+                "version": record.version,
+                "status": "updated"
+            }))).into_response()
+        }
+        _ => (StatusCode::CONFLICT, Json(json!({
+            "error": "namespace update rejected: the object is not committed, \
+                      or a precondition or expected_version did not match",
+            "path": path,
+            "root_cid": root_cid_hex,
+        }))).into_response(),
+    }
 }
 
 // Helper function to parse CID from hex string
@@ -509,13 +1165,49 @@ fn parse_cid_from_hex(hex: &str) -> Result<Cid, String> {
 }
 
 pub async fn delete_namespace(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     Path(path): Path<String>,
-) -> Json<Value> {
-    Json(json!({
-        "path": path,
-        "status": "deleted"
-    }))
+) -> axum::response::Response {
+    let exists = {
+        let raft = state.raft.read().await;
+        raft.state_machine()
+            .namespace_index
+            .get(&path)
+            .is_some_and(|record| !record.deleted)
+    };
+
+    if !exists {
+        return (StatusCode::NOT_FOUND, Json(json!({
+            "error": "path not found",
+            "path": path,
+        }))).into_response();
+    }
+
+    // Soft delete for the same reasons as `delete_object`: it bumps `version`
+    // and keeps the record, so a later CAS update on this path still sees a
+    // monotonic version rather than behaving as if the path was never used.
+    let cmd = Command::Tombstone(TombstoneCmd {
+        cmd_id: uuid::Uuid::new_v4(),
+        target: TombstoneTarget::Namespace(path.clone()),
+        mode: DeleteMode::SoftDelete,
+    });
+
+    match state.submit(cmd).await {
+        Ok(crate::raft::Submitted::Applied) => (StatusCode::OK, Json(json!({
+            "path": path,
+            "status": "deleted",
+        }))).into_response(),
+        Ok(crate::raft::Submitted::NotLeader { leader_id }) => {
+            not_leader_response(&state, leader_id, &format!("/api/v1/namespace/{path}"))
+        }
+        Err(e) => {
+            tracing::error!(path = %path, "namespace delete failed: {}", e);
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({
+                "error": "delete failed",
+                "path": path,
+            }))).into_response()
+        }
+    }
 }
 
 // ============================================================================
@@ -527,6 +1219,59 @@ pub struct PutChunkQuery {
     pub node_id: Option<String>,
 }
 
+/// Storage-node addresses this chunk belongs on, by the same rendezvous
+/// placement `create_session` used.
+///
+/// Placement is a pure function of the chunk CID, the replication factor and
+/// the online set (`monoce-placement`), so recomputing it here lands on the
+/// nodes the session was told about rather than a second, unrelated choice.
+/// The target factor comes from the chunk map entry `AllocateChunks` wrote;
+/// a chunk with no entry (a direct PUT outside any session) gets 1.
+async fn placement_addresses(state: &AppState, chunk_cid: &Cid) -> Vec<String> {
+    let rf = {
+        let raft = state.raft.read().await;
+        raft.state_machine()
+            .chunk_map
+            .get(chunk_cid)
+            .map(|record| record.replicas_target)
+            .unwrap_or(1)
+    };
+
+    let (topology, addr_by_id): (ClusterTopology, HashMap<NodeId, String>) = {
+        let registry = state.node_registry.read().await;
+        let mut topology = ClusterTopology::default();
+        let mut addr_by_id = HashMap::new();
+        for record in registry.nodes.values().filter(|n| n.is_online) {
+            let id = synthetic_node_id(&record.node_id);
+            topology.add_node(PlacementNodeInfo {
+                id,
+                address: record.address.clone(),
+                region: None,
+                zone: None,
+                rack: None,
+                weight: 1,
+                available_bytes: u64::MAX,
+                is_healthy: true,
+            });
+            addr_by_id.insert(id, record.address.clone());
+        }
+        (topology, addr_by_id)
+    };
+
+    let policy = PlacementPolicy {
+        replication_factor: rf,
+        min_replication_factor: 1,
+        storage_class: StorageClass::Hot,
+        constraints: vec![],
+    };
+    let engine = PlacementEngine::new(topology, policy.clone());
+    engine
+        .select_replicas(chunk_cid, rf, Some(&policy))
+        .iter()
+        .filter_map(|id| addr_by_id.get(id).cloned())
+        .collect()
+}
+
 pub async fn put_chunk(
     State(state): State<AppState>,
     Path(cid_hex): Path<String>,
@@ -534,7 +1279,7 @@ pub async fn put_chunk(
     body: Bytes,
 ) -> impl IntoResponse {
     let computed_cid = Cid::from_bytes(&body, Codec::Chunk);
-    
+
     if computed_cid.to_hex() != cid_hex {
         return (StatusCode::BAD_REQUEST, Json(json!({
             "error": "CID mismatch",
@@ -542,45 +1287,91 @@ pub async fn put_chunk(
             "actual": computed_cid.to_hex()
         }))).into_response();
     }
-    
+
     let size = body.len();
     let chunk = monoce_common::Chunk {
         cid: computed_cid.clone(),
         size: size as u64,
-        data: body,
+        data: body.clone(),
     };
-    
+
     let mut store = state.store.write().await;
     match store.put(chunk) {
         Ok(_) => {
             drop(store);
 
-            // Record chunk location
-            let node_address = if let Some(ref node_id) = query.node_id {
-                // Look up node address from registry
-                let registry = state.node_registry.read().await;
-                registry
-                    .nodes
-                    .get(node_id)
-                    .map(|n| n.address.clone())
-                    .unwrap_or_else(|| state.self_url.clone())
-            } else {
-                state.self_url.clone()
-            };
-
-            let mut locations = state.chunk_locations.write().await;
-            let addrs = locations.entry(cid_hex.clone()).or_default();
-            // Re-uploading a chunk to the same node must not duplicate the
-            // entry; clients walk this list in order and would retry the same
-            // node twice. Matches the guard in cluster.rs replication_loop.
-            if !addrs.contains(&node_address) {
-                addrs.push(node_address);
+            // Forward the bytes to the storage nodes this chunk belongs on.
+            //
+            // Without this the gateway is the only holder of anything uploaded
+            // through the browser: `state.store` is an in-memory map that is
+            // never restored from disk, so a restart loses the data outright.
+            // The dashboard cannot write to the nodes itself — they serve no
+            // CORS headers and are on other ports — so the forward has to
+            // happen here.
+            //
+            // A location is recorded only for a node that acknowledged the
+            // write. Recording the intended placement instead would put
+            // addresses in the map for nodes that never received the bytes:
+            // downloads would try them and fail, and the replication loop would
+            // count them toward the target and never repair the shortfall.
+            let mut stored_on: Vec<String> = Vec::new();
+            for address in placement_addresses(&state, &computed_cid).await {
+                if address == state.self_url {
+                    continue;
+                }
+                let url = format!("{}/api/v1/chunks/{}", address.trim_end_matches('/'), cid_hex);
+                match REPLICA_HTTP.put(&url).body(body.clone()).send().await {
+                    Ok(response) if response.status().is_success() => stored_on.push(address),
+                    Ok(response) => tracing::warn!(
+                        cid = %cid_hex, node = %address, status = %response.status(),
+                        "storage node rejected a forwarded chunk"
+                    ),
+                    Err(e) => tracing::warn!(
+                        cid = %cid_hex, node = %address,
+                        "forwarding a chunk to a storage node failed: {}", e
+                    ),
+                }
             }
+
+            // `?node_id=` attributes the write to a specific node when a caller
+            // has already placed the bytes there itself.
+            if let Some(ref node_id) = query.node_id {
+                let registry = state.node_registry.read().await;
+                if let Some(record) = registry.nodes.get(node_id)
+                    && !stored_on.contains(&record.address)
+                {
+                    stored_on.push(record.address.clone());
+                }
+            }
+
+            // Nothing accepted it: no nodes online, or every forward failed. The
+            // gateway still holds the bytes, so name itself — otherwise the
+            // chunk has no location at all and the replication loop has no
+            // source to copy from once a node does come up.
+            if stored_on.is_empty() {
+                stored_on.push(state.self_url.clone());
+            }
+
+            {
+                let mut locations = state.chunk_locations.write().await;
+                let addrs = locations.entry(cid_hex.clone()).or_default();
+                // Re-uploading a chunk to the same node must not duplicate the
+                // entry; clients walk this list in order and would retry the
+                // same node twice. Matches the guard in cluster.rs
+                // replication_loop.
+                for address in &stored_on {
+                    if !addrs.contains(address) {
+                        addrs.push(address.clone());
+                    }
+                }
+            }
+            state.persist_chunk_locations().await;
 
             (StatusCode::CREATED, Json(json!({
                 "cid": cid_hex,
                 "size": size,
-                "status": "stored"
+                "status": "stored",
+                "replicas": stored_on
             }))).into_response()
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({
@@ -589,29 +1380,30 @@ pub async fn put_chunk(
     }
 }
 
-pub async fn get_chunk(
-    State(state): State<AppState>,
-    Path(cid_hex): Path<String>,
-) -> impl IntoResponse {
-    let store = state.store.read().await;
-    
-    for cid in store.list() {
-        if cid.to_hex() == cid_hex {
-            if let Ok(Some(chunk)) = store.get(&cid) {
-                return (StatusCode::OK, chunk.data.to_vec()).into_response();
-            }
-        }
-    }
-    
-    (StatusCode::NOT_FOUND, "chunk not found".to_string()).into_response()
-}
+/// Shared outbound client for replica fetches.
+///
+/// `reqwest::Client` owns a connection pool and a resolver, so building one per
+/// request opens a fresh TCP connection for every chunk of every download. The
+/// timeouts match `monoce-cli`'s client (`monoce-cli/src/client.rs:38`): a dead
+/// node has to fail over to the next replica rather than hang the caller.
+static REPLICA_HTTP: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .build()
+        .expect("failed to build the replica HTTP client")
+});
 
-pub async fn get_chunk_locations(
-    State(state): State<AppState>,
-    Path(cid_hex): Path<String>,
-) -> Json<Vec<String>> {
+/// Replica addresses for a chunk, ordered so nodes the registry believes are
+/// online come first.
+///
+/// Clients walk this list in order, so a replica on a node that failed its last
+/// health check must not be handed out ahead of a healthy one. Addresses we know
+/// nothing about (e.g. this gateway itself) are treated as online so they keep
+/// their place ahead of known-dead nodes.
+async fn chunk_locations_for(state: &AppState, cid_hex: &str) -> Vec<String> {
     let locations = state.chunk_locations.read().await;
-    let mut result = locations.get(&cid_hex).cloned().unwrap_or_default();
+    let mut result = locations.get(cid_hex).cloned().unwrap_or_default();
     drop(locations);
 
     // Check if chunk is also stored locally
@@ -623,11 +1415,6 @@ pub async fn get_chunk_locations(
         result.push(state.self_url.clone());
     }
 
-    // Order replicas so that nodes the registry believes are online come first.
-    // Clients walk this list in order, so a replica on a node that failed its
-    // last health check must not be handed out ahead of a healthy one.
-    // Addresses we know nothing about (e.g. this gateway itself) are treated as
-    // online so they keep their place ahead of known-dead nodes.
     let registry = state.node_registry.read().await;
     let is_online = |address: &String| -> bool {
         registry
@@ -640,8 +1427,93 @@ pub async fn get_chunk_locations(
     result.sort_by_key(|address| !is_online(address));
     drop(registry);
 
-    // If no locations found, return empty
-    Json(result)
+    result
+}
+
+/// Reads a chunk's bytes: from the local store if present, otherwise from a
+/// replica that holds it.
+///
+/// The fallback is what makes the dashboard able to read anything at all. There
+/// is no CORS layer anywhere in this workspace and the storage nodes listen on
+/// their own ports, so a browser can only ever reach this one origin — every
+/// byte a CLI upload put directly on a node (`monoce-cli/src/client.rs:101`) has
+/// to come back through here.
+///
+/// Replicas are tried in `chunk_locations_for` order and the bytes are verified
+/// against the CID before being returned: a node serving wrong bytes is treated
+/// exactly like an unreachable one, which is what `monoce get` does
+/// (`monoce-cli/src/commands.rs:272`).
+///
+/// `self_url` is skipped. It appears in the location list for anything uploaded
+/// through this gateway, and following it would make the gateway proxy to
+/// itself. Nothing is written back into `state.store` either — it is an
+/// unbounded in-memory map, so caching every proxied chunk would turn one large
+/// download into an OOM.
+async fn read_chunk_bytes(state: &AppState, cid_hex: &str) -> Option<Bytes> {
+    {
+        let store = state.store.read().await;
+        for cid in store.list() {
+            if cid.to_hex() == cid_hex
+                && let Ok(Some(chunk)) = store.get(&cid)
+            {
+                return Some(chunk.data);
+            }
+        }
+    }
+
+    for address in chunk_locations_for(state, cid_hex).await {
+        if address == state.self_url {
+            continue;
+        }
+        let url = format!("{}/api/v1/chunks/{}", address.trim_end_matches('/'), cid_hex);
+        match REPLICA_HTTP.get(&url).send().await {
+            Ok(response) if response.status().is_success() => match response.bytes().await {
+                Ok(data) => {
+                    if Cid::from_bytes(&data, Codec::Chunk).to_hex() == cid_hex {
+                        return Some(data);
+                    }
+                    tracing::warn!(
+                        cid = %cid_hex, node = %address,
+                        "replica served bytes that do not match the CID"
+                    );
+                }
+                Err(e) => tracing::warn!(
+                    cid = %cid_hex, node = %address, "reading replica body failed: {}", e
+                ),
+            },
+            Ok(response) => tracing::debug!(
+                cid = %cid_hex, node = %address, status = %response.status(),
+                "replica does not hold this chunk"
+            ),
+            Err(e) => tracing::warn!(
+                cid = %cid_hex, node = %address, "replica unreachable: {}", e
+            ),
+        }
+    }
+
+    None
+}
+
+pub async fn get_chunk(
+    State(state): State<AppState>,
+    Path(cid_hex): Path<String>,
+) -> impl IntoResponse {
+    match read_chunk_bytes(&state, &cid_hex).await {
+        Some(data) => (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
+            data,
+        )
+            .into_response(),
+        None => (StatusCode::NOT_FOUND, "chunk not found".to_string()).into_response(),
+    }
+}
+
+pub async fn get_chunk_locations(
+    State(state): State<AppState>,
+    Path(cid_hex): Path<String>,
+) -> Json<Vec<String>> {
+    Json(chunk_locations_for(&state, &cid_hex).await)
 }
 
 #[derive(Debug, Deserialize)]
@@ -667,11 +1539,18 @@ pub async fn register_chunk_location(
     Path(cid_hex): Path<String>,
     Json(req): Json<RegisterChunkLocationRequest>,
 ) -> impl IntoResponse {
-    let mut locations = state.chunk_locations.write().await;
-    let addrs = locations.entry(cid_hex.clone()).or_insert_with(Vec::new);
-    if !addrs.contains(&req.node_address) {
-        addrs.push(req.node_address.clone());
+    {
+        let mut locations = state.chunk_locations.write().await;
+        let addrs = locations.entry(cid_hex.clone()).or_default();
+        if !addrs.contains(&req.node_address) {
+            addrs.push(req.node_address.clone());
+        }
     }
+    // Durable before the client is told the location is registered. Otherwise
+    // a crash inside the 5-second snapshot window loses the only record of
+    // where this chunk lives.
+    state.persist_chunk_locations().await;
+
     (StatusCode::OK, Json(json!({
         "cid": cid_hex,
         "node_address": req.node_address,
@@ -683,6 +1562,10 @@ pub async fn register_chunk_location(
 // Node Registration Handlers
 // ============================================================================
 
+/// Authentication for this route lives in [`crate::auth::require_auth`], which
+/// runs in front of every route including this one. Plan 004's bespoke
+/// `MONOCE_REGISTRATION_TOKEN` check used to sit here; it was removed rather
+/// than left running in parallel with the middleware.
 pub async fn register_node(
     State(state): State<AppState>,
     Json(req): Json<RegisterNodeRequest>,
@@ -753,13 +1636,24 @@ pub async fn get_cluster(
 ) -> Json<ClusterInfo> {
     let registry = state.node_registry.read().await;
 
-    // Start with this gateway node as leader
+    // Real consensus state, not a placeholder: the term advances every time
+    // this gateway starts a new one, and `is_leader` is the role the core
+    // actually holds.
+    let (term, is_leader, leader_id) = {
+        let raft = state.raft.read().await;
+        (
+            raft.term(),
+            raft.is_leader(),
+            raft.leader_id().map(|id| id.to_string()),
+        )
+    };
+
     let mut members = vec![NodeInfo {
         node_id: state.node_id.clone(),
         address: state.self_url.clone(),
-        role: "leader".to_string(),
+        role: if is_leader { "leader" } else { "follower" }.to_string(),
         state: "healthy".to_string(),
-        is_leader: true,
+        is_leader,
     }];
 
     // Add storage nodes from registry
@@ -775,8 +1669,16 @@ pub async fn get_cluster(
 
     Json(ClusterInfo {
         cluster_id: state.cluster_id.clone(),
-        term: SINGLE_NODE_TERM,
-        leader_id: state.node_id.clone(),
+        term,
+        // The RAFT identity is a UUID; report the configured name when this
+        // node is itself the leader so the field stays human-readable, and the
+        // raw id otherwise. An empty string means no leader is known — during
+        // an election that is the honest answer.
+        leader_id: if is_leader {
+            state.node_id.clone()
+        } else {
+            leader_id.unwrap_or_default()
+        },
         members,
     })
 }
@@ -792,30 +1694,22 @@ pub async fn get_manifest(
         &cid_str
     };
 
-    // Find matching CID in store
-    let store = state.store.read().await;
-    for stored_cid in store.list() {
-        if stored_cid.to_hex() == cid_hex {
-            if let Ok(Some(chunk)) = store.get(&stored_cid) {
-                // Deserialize manifest from chunk data
-                match serde_json::from_slice::<monoce_common::Manifest>(&chunk.data) {
-                    Ok(manifest) => {
-                        return (StatusCode::OK, Json(manifest)).into_response();
-                    }
-                    Err(e) => {
-                        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({
-                            "error": format!("failed to deserialize manifest: {}", e)
-                        }))).into_response();
-                    }
-                }
-            }
-        }
-    }
+    // Read through `read_chunk_bytes` rather than the local store alone: a
+    // manifest uploaded by the CLI lives on a storage node and never passes
+    // through this gateway, so a store-only lookup 404s for every CLI object.
+    let Some(bytes) = read_chunk_bytes(&state, cid_hex).await else {
+        return (StatusCode::NOT_FOUND, Json(json!({
+            "error": "manifest not found",
+            "cid": cid_str
+        }))).into_response();
+    };
 
-    (StatusCode::NOT_FOUND, Json(json!({
-        "error": "manifest not found",
-        "cid": cid_str
-    }))).into_response()
+    match serde_json::from_slice::<monoce_common::Manifest>(&bytes) {
+        Ok(manifest) => (StatusCode::OK, Json(manifest)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({
+            "error": format!("failed to deserialize manifest: {}", e)
+        }))).into_response(),
+    }
 }
 
 pub async fn health_check() -> &'static str {
@@ -832,6 +1726,185 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
+
+    // ------------------------------------------------------------------
+    // Placement test helpers
+    // ------------------------------------------------------------------
+
+    /// State with exactly `count` online registry nodes and nothing inherited
+    /// from `MONOCE_STORAGE_NODES` in the test environment.
+    async fn state_with_online_nodes(count: usize) -> AppState {
+        let state = AppState::new(
+            "gateway-1".to_string(),
+            "cluster-1".to_string(),
+            "http://127.0.0.1:19999".to_string(),
+        );
+        let mut registry = state.node_registry.write().await;
+        registry.nodes.clear();
+        for i in 1..=count {
+            let node_id = format!("node-{i}");
+            registry.nodes.insert(
+                node_id.clone(),
+                NodeRecord {
+                    node_id,
+                    address: format!("http://127.0.0.1:900{i}"),
+                    is_online: true,
+                    last_seen_ms: 0,
+                },
+            );
+        }
+        drop(registry);
+        state
+    }
+
+    /// A real 64-hex CID, since placement now parses the CID to hash it.
+    fn chunk_cid_hex(seed: &[u8]) -> String {
+        Cid::from_bytes(seed, Codec::Chunk).to_hex()
+    }
+
+    /// POST /api/v1/sessions and return `placements` as
+    /// `Vec<(chunk_cid, node_addresses)>`.
+    async fn post_session(
+        state: AppState,
+        cids: &[String],
+        rf: u32,
+    ) -> Vec<(String, Vec<String>)> {
+        let chunks: Vec<Value> = cids
+            .iter()
+            .map(|cid| json!({ "cid": cid, "size": 1024 }))
+            .collect();
+        let body = json!({ "chunks": chunks, "replication_factor": rf }).to_string();
+
+        let gateway = crate::http::HttpGateway::new("127.0.0.1:0".parse().unwrap(), state);
+        let response = gateway
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: Value = serde_json::from_slice(&bytes).unwrap();
+
+        json["placements"]
+            .as_array()
+            .expect("placements should be an array")
+            .iter()
+            .map(|p| {
+                let cid = p["chunk_cid"].as_str().unwrap().to_string();
+                let addrs = p["node_addresses"]
+                    .as_array()
+                    .expect("node_addresses should be an array")
+                    .iter()
+                    .map(|a| a.as_str().unwrap().to_string())
+                    .collect();
+                (cid, addrs)
+            })
+            .collect()
+    }
+
+    /// Placement stability rests entirely on this being a pure function of the
+    /// node's string ID: a random or restart-varying UUID would reshuffle every
+    /// chunk in the cluster on each gateway restart.
+    #[test]
+    fn synthetic_node_id_is_deterministic() {
+        assert_eq!(synthetic_node_id("node-1"), synthetic_node_id("node-1"));
+        assert_ne!(synthetic_node_id("node-1"), synthetic_node_id("node-2"));
+        // Distinct across a wider set, so placement cannot silently collapse
+        // two registry nodes onto one placement identity.
+        let ids: std::collections::HashSet<NodeId> =
+            (0..64).map(|i| synthetic_node_id(&format!("node-{i}"))).collect();
+        assert_eq!(ids.len(), 64);
+    }
+
+    /// Rendezvous hashing must actually distribute chunks: if every chunk landed
+    /// on one node, replication would be pointless.
+    #[tokio::test]
+    async fn create_session_spreads_across_registered_nodes() {
+        let state = state_with_online_nodes(3).await;
+        let cids: Vec<String> = (0..6)
+            .map(|i| chunk_cid_hex(format!("spread chunk {i}").as_bytes()))
+            .collect();
+
+        let placements = post_session(state, &cids, 2).await;
+        assert_eq!(placements.len(), 6);
+
+        let used: std::collections::HashSet<String> = placements
+            .iter()
+            .flat_map(|(_, addrs)| addrs.iter().cloned())
+            .collect();
+        assert!(
+            used.len() > 1,
+            "placement must span more than one node, got {used:?}"
+        );
+        assert!(
+            !used.contains("http://127.0.0.1:19999"),
+            "no chunk should fall back to self_url when 3 nodes are online, got {used:?}"
+        );
+    }
+
+    /// With more online nodes than the replication factor, every chunk must get
+    /// exactly `rf` distinct addresses.
+    #[tokio::test]
+    async fn create_session_returns_rf_addresses_per_chunk() {
+        let state = state_with_online_nodes(3).await;
+        let cids: Vec<String> = (0..6)
+            .map(|i| chunk_cid_hex(format!("rf chunk {i}").as_bytes()))
+            .collect();
+
+        for (cid, addrs) in post_session(state, &cids, 2).await {
+            assert_eq!(addrs.len(), 2, "chunk {cid} got {addrs:?}, expected 2");
+            let distinct: std::collections::HashSet<&String> = addrs.iter().collect();
+            assert_eq!(distinct.len(), 2, "chunk {cid} got duplicate nodes: {addrs:?}");
+        }
+    }
+
+    /// Single-node mode: with nothing registered, the only place a client can
+    /// send bytes is the gateway itself.
+    #[tokio::test]
+    async fn create_session_falls_back_when_registry_empty() {
+        let state = state_with_online_nodes(0).await;
+        let cid = chunk_cid_hex(b"lonely chunk");
+
+        let placements = post_session(state, std::slice::from_ref(&cid), 2).await;
+        assert_eq!(placements.len(), 1);
+        assert_eq!(placements[0].1, vec!["http://127.0.0.1:19999".to_string()]);
+    }
+
+    /// The property round-robin did not have: the same chunk CID against the
+    /// same registry must place identically, in two independently constructed
+    /// sessions. Round-robin keyed off the chunk's index in the request, so the
+    /// same chunk in a different batch moved.
+    #[tokio::test]
+    async fn placement_is_stable_across_calls() {
+        let cids = vec![
+            chunk_cid_hex(b"stable chunk A"),
+            chunk_cid_hex(b"stable chunk B"),
+        ];
+
+        let first = post_session(state_with_online_nodes(3).await, &cids, 2).await;
+        // Second call sends the same chunks in the opposite order, so a
+        // position-dependent scheme (the old round-robin) would disagree.
+        let reversed: Vec<String> = cids.iter().rev().cloned().collect();
+        let second = post_session(state_with_online_nodes(3).await, &reversed, 2).await;
+
+        for (cid, addrs) in &first {
+            let (_, other) = second
+                .iter()
+                .find(|(c, _)| c == cid)
+                .expect("same chunk must appear in both sessions");
+            assert_eq!(addrs, other, "placement for {cid} was not stable");
+        }
+    }
 
     #[test]
     fn test_app_state_creation() {
@@ -965,5 +2038,693 @@ mod tests {
             "re-uploading the same chunk must not duplicate the location entry, got {addrs:?}"
         );
         assert_eq!(addrs[0], "http://127.0.0.1:19999");
+    }
+
+    // ========================================================================
+    // Upload session lifecycle (plan 006)
+    // ========================================================================
+
+    fn session_test_state() -> AppState {
+        AppState::new(
+            "gateway-1".to_string(),
+            "cluster-1".to_string(),
+            "http://127.0.0.1:19999".to_string(),
+        )
+    }
+
+    fn test_router(state: AppState) -> axum::Router {
+        crate::http::HttpGateway::new("127.0.0.1:0".parse().unwrap(), state).router()
+    }
+
+    async fn json_body(response: axum::response::Response) -> Value {
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    /// Allocate a session for `chunks` (hex cid, size) and return its id.
+    async fn allocate(app: &axum::Router, chunks: &[(String, u64)]) -> String {
+        let chunk_json: Vec<Value> = chunks
+            .iter()
+            .map(|(cid, size)| json!({"cid": cid, "size": size}))
+            .collect();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"chunks": chunk_json}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        json_body(response).await["session_id"]
+            .as_str()
+            .expect("session_id must be a string")
+            .to_string()
+    }
+
+    async fn commit(app: &axum::Router, session_id: &str, body: Value) -> axum::response::Response {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/sessions/{session_id}/commit"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn commit_unknown_session_returns_404() {
+        let app = test_router(session_test_state());
+        let root = Cid::from_bytes(b"root", Codec::Manifest).to_hex();
+
+        let response = commit(
+            &app,
+            &uuid::Uuid::new_v4().to_string(),
+            json!({"root_cid": root, "chunk_cids": []}),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn commit_with_invalid_session_id_returns_400() {
+        let app = test_router(session_test_state());
+        let root = Cid::from_bytes(b"root", Codec::Manifest).to_hex();
+
+        let response = commit(&app, "not-a-uuid", json!({"root_cid": root, "chunk_cids": []})).await;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// Regression test for the original bug: an upload whose chunks never
+    /// landed used to report `committed`. It must now be rejected.
+    #[tokio::test]
+    async fn commit_without_uploaded_chunks_returns_409() {
+        let app = test_router(session_test_state());
+        let chunk = Cid::from_bytes(b"never uploaded", Codec::Chunk).to_hex();
+        let root = Cid::from_bytes(b"root", Codec::Manifest).to_hex();
+
+        let session_id = allocate(&app, &[(chunk.clone(), 1024)]).await;
+        let response = commit(
+            &app,
+            &session_id,
+            json!({"root_cid": root, "chunk_cids": [chunk]}),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = json_body(response).await;
+        assert_eq!(body["missing_chunks"], 1);
+    }
+
+    #[tokio::test]
+    async fn commit_succeeds_when_all_chunks_present() {
+        let state = session_test_state();
+        let app = test_router(state.clone());
+        let chunk = Cid::from_bytes(b"uploaded chunk", Codec::Chunk).to_hex();
+        let root = Cid::from_bytes(b"root", Codec::Manifest).to_hex();
+
+        let session_id = allocate(&app, &[(chunk.clone(), 1024)]).await;
+        state
+            .chunk_locations
+            .write()
+            .await
+            .insert(chunk.clone(), vec!["http://127.0.0.1:9001".to_string()]);
+
+        let response = commit(
+            &app,
+            &session_id,
+            json!({"root_cid": root, "chunk_cids": [chunk]}),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(body["status"], "committed");
+        assert_eq!(body["root_cid"], root);
+
+        // The commit must actually publish the object, not just report success.
+        let raft = state.raft.read().await;
+    let meta = raft.state_machine();
+        let record = meta
+            .object_index
+            .values()
+            .find(|r| r.root_cid.to_hex() == root)
+            .expect("commit must write the object index");
+        assert_eq!(record.chunk_count, 1);
+        assert_eq!(record.size, 1024, "size must come from the allocated chunk");
+    }
+
+    /// Since plan 005a the CLI allocates the manifest as the session's final
+    /// chunk, so the session holds N+1 chunks for an N-chunk object. The
+    /// published `chunk_count` must describe the object, not the session, and
+    /// must agree with the `size` computed from the same list.
+    #[tokio::test]
+    async fn commit_does_not_count_the_manifest_chunk() {
+        let state = session_test_state();
+        let app = test_router(state.clone());
+        let data = Cid::from_bytes(b"the only data chunk", Codec::Chunk).to_hex();
+        let manifest = Cid::from_bytes(b"the manifest bytes", Codec::Manifest).to_hex();
+
+        // Allocate exactly as the CLI does: data chunks, then the manifest.
+        let session_id = allocate(&app, &[(data.clone(), 4096), (manifest.clone(), 128)]).await;
+        {
+            let mut locations = state.chunk_locations.write().await;
+            for cid in [&data, &manifest] {
+                locations.insert(cid.clone(), vec!["http://127.0.0.1:9001".to_string()]);
+            }
+        }
+
+        // The manifest lists only the data chunks — it never contains itself.
+        let response = commit(
+            &app,
+            &session_id,
+            json!({"root_cid": manifest, "chunk_cids": [data]}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let raft = state.raft.read().await;
+    let meta = raft.state_machine();
+        let record = meta
+            .object_index
+            .values()
+            .find(|r| r.root_cid.to_hex() == manifest)
+            .expect("commit must write the object index");
+        assert_eq!(
+            record.chunk_count, 1,
+            "chunk_count must describe the object (1 data chunk), not the \
+             session (2 chunks including the manifest)"
+        );
+        assert_eq!(
+            record.size, 4096,
+            "size must exclude the manifest chunk, and stay consistent with chunk_count"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_session_reports_real_counts() {
+        let state = session_test_state();
+        let app = test_router(state.clone());
+        let uploaded = Cid::from_bytes(b"chunk one", Codec::Chunk).to_hex();
+        let pending = Cid::from_bytes(b"chunk two", Codec::Chunk).to_hex();
+
+        let session_id = allocate(&app, &[(uploaded.clone(), 10), (pending, 20)]).await;
+        state
+            .chunk_locations
+            .write()
+            .await
+            .insert(uploaded, vec!["http://127.0.0.1:9001".to_string()]);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/sessions/{session_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(body["chunks_total"], 2);
+        assert_eq!(body["chunks_received"], 1);
+        assert_eq!(body["state"], "allocated");
+    }
+
+    #[tokio::test]
+    async fn get_session_unknown_returns_404() {
+        let app = test_router(session_test_state());
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/sessions/{}", uuid::Uuid::new_v4()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    // ========================================================================
+    // Node registration authentication
+    //
+    // Plan 004 enforced this inline in `register_node` with a bespoke shared
+    // secret. Plan 009 replaced it with `auth::require_auth` in front of every
+    // route, so these cover the same property — an unauthenticated caller must
+    // not be able to insert or replace a node record — through the new
+    // mechanism. The generic middleware behaviour is tested in `auth.rs`.
+    // ========================================================================
+
+    /// Obviously-fake secret. Never a real one, in any test.
+    const TEST_SECRET: &str = "test-secret";
+
+    /// State with an empty registry, so "did the registration land?" can be
+    /// asserted regardless of `MONOCE_STORAGE_NODES` in the test environment.
+    /// `authenticated` turns on the same middleware the gateway binary uses.
+    async fn registration_state(authenticated: bool) -> AppState {
+        let mut state = AppState::new(
+            "gateway-1".to_string(),
+            "cluster-1".to_string(),
+            "http://127.0.0.1:19999".to_string(),
+        );
+        if authenticated {
+            state = state.with_auth(
+                Some(monoce_security::TokenValidator::new(
+                    TEST_SECRET.as_bytes().to_vec(),
+                )),
+                crate::auth::default_access_control(),
+            );
+        }
+        state.node_registry.write().await.nodes.clear();
+        state
+    }
+
+    /// A valid `Authorization` header value for `subject`, signed with
+    /// `TEST_SECRET` and expiring an hour out.
+    fn bearer_for(subject: &str) -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            // Claims are in seconds, unlike the milliseconds used elsewhere in
+            // this file; millisecond values would never expire.
+            .as_secs();
+        let token = monoce_security::TokenValidator::new(TEST_SECRET.as_bytes().to_vec())
+            .generate(&monoce_security::token::TokenClaims {
+                sub: subject.to_string(),
+                exp: now + 3600,
+                iat: now,
+                scope: vec![],
+            })
+            .expect("token generation must succeed");
+        format!("Bearer {token}")
+    }
+
+    /// POST a registration for `node-7`, optionally with an `Authorization`
+    /// header value.
+    async fn post_registration(
+        app: axum::Router,
+        auth: Option<&str>,
+    ) -> axum::response::Response {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/api/v1/nodes/register")
+            .header("content-type", "application/json");
+        if let Some(auth) = auth {
+            builder = builder.header("authorization", auth);
+        }
+        app.oneshot(
+            builder
+                .body(Body::from(
+                    r#"{"node_id":"node-7","address":"http://127.0.0.1:9007"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn register_node_rejects_missing_token() {
+        let state = registration_state(true).await;
+        let response = post_registration(test_router(state.clone()), None).await;
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            state.node_registry.read().await.nodes.is_empty(),
+            "an unauthenticated registration must not mutate the registry"
+        );
+    }
+
+    #[tokio::test]
+    async fn register_node_rejects_wrong_token() {
+        let state = registration_state(true).await;
+        let response =
+            post_registration(test_router(state.clone()), Some("Bearer wrong-token")).await;
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            state.node_registry.read().await.nodes.is_empty(),
+            "a bad token must not mutate the registry"
+        );
+    }
+
+    #[tokio::test]
+    async fn register_node_accepts_valid_token() {
+        let state = registration_state(true).await;
+        let response =
+            post_registration(test_router(state.clone()), Some(&bearer_for("node-7"))).await;
+
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let registry = state.node_registry.read().await;
+        assert_eq!(
+            registry.nodes.get("node-7").map(|n| n.address.as_str()),
+            Some("http://127.0.0.1:9007")
+        );
+    }
+
+    /// With no secret configured the endpoint stays open — the documented
+    /// single-host development behavior.
+    #[tokio::test]
+    async fn register_node_allows_all_when_token_unset() {
+        let state = registration_state(false).await;
+        let response = post_registration(test_router(state.clone()), None).await;
+
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert!(state.node_registry.read().await.nodes.contains_key("node-7"));
+    }
+
+    // ------------------------------------------------------------------
+    // Chunk proxy, deletes, namespace listing, object status
+    // ------------------------------------------------------------------
+
+    /// Spawn a throwaway storage node that serves exactly `body` for any chunk
+    /// GET, and return its base URL.
+    ///
+    /// A real socket rather than a mocked client: the proxy path is only worth
+    /// testing end to end, including the URL it builds and the failover when a
+    /// response does not verify.
+    async fn spawn_replica(body: &'static [u8]) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/api/v1/chunks/{cid}",
+            axum::routing::get(move || async move { body.to_vec() }),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    async fn get(app: &axum::Router, uri: &str) -> axum::response::Response {
+        app.clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn delete(app: &axum::Router, uri: &str) -> axum::response::Response {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// `/namespace` is mounted without a path parameter, so a `Path` extractor
+    /// in the handler made axum reject every request with a 500 — the only
+    /// route that can list the namespace was unusable.
+    #[tokio::test]
+    async fn list_namespace_returns_200_not_500() {
+        let app = test_router(session_test_state());
+
+        let response = get(&app, "/api/v1/namespace").await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_body(response).await["entries"], json!([]));
+    }
+
+    /// The decisive test for the download path: the gateway's own store is
+    /// empty, exactly as it is for anything the CLI uploaded straight to a
+    /// node, so bytes can only come back by proxying to the replica.
+    #[tokio::test]
+    async fn get_chunk_proxies_from_a_replica() {
+        const PAYLOAD: &[u8] = b"bytes that only the storage node ever held";
+        let cid = Cid::from_bytes(PAYLOAD, Codec::Chunk).to_hex();
+
+        let state = session_test_state();
+        state
+            .chunk_locations
+            .write()
+            .await
+            .insert(cid.clone(), vec![spawn_replica(PAYLOAD).await]);
+        assert!(
+            state.store.read().await.list().is_empty(),
+            "the local store must be empty or this proves nothing"
+        );
+
+        let response = get(&test_router(state), &format!("/api/v1/chunks/{cid}")).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), PAYLOAD);
+    }
+
+    /// A replica serving bytes that do not hash to the CID must be treated like
+    /// an unreachable one and skipped, not returned to the caller.
+    #[tokio::test]
+    async fn get_chunk_skips_a_replica_serving_wrong_bytes() {
+        const PAYLOAD: &[u8] = b"the genuine chunk payload";
+        const CORRUPT: &[u8] = b"not the chunk you asked for";
+        let cid = Cid::from_bytes(PAYLOAD, Codec::Chunk).to_hex();
+
+        let state = session_test_state();
+        state.chunk_locations.write().await.insert(
+            cid.clone(),
+            vec![spawn_replica(CORRUPT).await, spawn_replica(PAYLOAD).await],
+        );
+
+        let response = get(&test_router(state), &format!("/api/v1/chunks/{cid}")).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            body.as_ref(),
+            PAYLOAD,
+            "the corrupt replica must be skipped, not served"
+        );
+    }
+
+    /// `self_url` is in the location list for anything uploaded through the
+    /// gateway. Following it would make the gateway proxy to itself, so a
+    /// location list naming only this gateway with an empty store must 404
+    /// rather than recurse.
+    #[tokio::test]
+    async fn get_chunk_does_not_proxy_to_itself() {
+        let state = session_test_state();
+        let self_url = state.self_url.clone();
+        let cid = Cid::from_bytes(b"never stored anywhere", Codec::Chunk).to_hex();
+        state
+            .chunk_locations
+            .write()
+            .await
+            .insert(cid.clone(), vec![self_url]);
+
+        let response = get(&test_router(state), &format!("/api/v1/chunks/{cid}")).await;
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// Commit an object and return `(root_cid_hex, state)`.
+    async fn commit_one_object(app: &axum::Router, state: &AppState) -> String {
+        let chunk = Cid::from_bytes(b"a data chunk", Codec::Chunk).to_hex();
+        let root = Cid::from_bytes(b"a manifest", Codec::Manifest).to_hex();
+        let session_id = allocate(app, &[(chunk.clone(), 1024)]).await;
+        state
+            .chunk_locations
+            .write()
+            .await
+            .insert(chunk.clone(), vec!["http://127.0.0.1:9001".to_string()]);
+        let response = commit(
+            app,
+            &session_id,
+            json!({"root_cid": root, "chunk_cids": [chunk]}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        root
+    }
+
+    /// Delete has to go through the log and change the state machine. The old
+    /// handler returned `{"status":"deleted"}` while deleting nothing, so
+    /// asserting on the response alone would pass against a stub — the object
+    /// disappearing from the listing is what makes this meaningful.
+    #[tokio::test]
+    async fn delete_object_tombstones_and_disappears_from_list() {
+        let state = session_test_state();
+        let app = test_router(state.clone());
+        let root = commit_one_object(&app, &state).await;
+
+        let before = json_body(get(&app, "/api/v1/objects").await).await;
+        assert_eq!(before["objects"].as_array().unwrap().len(), 1);
+
+        let response = delete(&app, &format!("/api/v1/objects/{root}")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let after = json_body(get(&app, "/api/v1/objects").await).await;
+        assert_eq!(
+            after["objects"].as_array().unwrap().len(),
+            0,
+            "a tombstoned object must not be listed"
+        );
+
+        let raft = state.raft.read().await;
+        let record = raft
+            .state_machine()
+            .object_index
+            .values()
+            .find(|r| r.root_cid.to_hex() == root)
+            .expect("soft delete keeps the record");
+        assert_eq!(record.state, monoce_common::ObjectState::Deleted);
+    }
+
+    #[tokio::test]
+    async fn delete_object_unknown_returns_404() {
+        let app = test_router(session_test_state());
+        let cid = Cid::from_bytes(b"never committed", Codec::Manifest).to_hex();
+
+        let response = delete(&app, &format!("/api/v1/objects/{cid}")).await;
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn delete_namespace_soft_deletes_and_bumps_version() {
+        let state = session_test_state();
+        let app = test_router(state.clone());
+        let root = commit_one_object(&app, &state).await;
+
+        let put = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/namespace/demo/file.bin")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"root_cid": root}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put.status(), StatusCode::OK);
+
+        let listed = json_body(get(&app, "/api/v1/namespace").await).await;
+        assert_eq!(listed["entries"].as_array().unwrap().len(), 1);
+
+        let response = delete(&app, "/api/v1/namespace/demo/file.bin").await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let after = json_body(get(&app, "/api/v1/namespace").await).await;
+        assert_eq!(after["entries"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            get(&app, "/api/v1/namespace/demo/file.bin").await.status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // Soft delete keeps the record so a later CAS update still sees a
+        // monotonic version; a hard delete would make the path look unused.
+        let raft = state.raft.read().await;
+        let record = raft
+            .state_machine()
+            .namespace_index
+            .get("demo/file.bin")
+            .expect("soft delete keeps the record");
+        assert!(record.deleted);
+        assert!(record.version > 1, "the tombstone must bump the version");
+    }
+
+    #[tokio::test]
+    async fn delete_namespace_unknown_returns_404() {
+        let app = test_router(session_test_state());
+
+        let response = delete(&app, "/api/v1/namespace/nothing/here").await;
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// `chunks` was hardcoded empty, so a detail view had nothing to render.
+    /// The replica list must follow the manifest's chunk order.
+    #[tokio::test]
+    async fn get_object_status_lists_manifest_chunks() {
+        let state = session_test_state();
+        let app = test_router(state.clone());
+
+        // Build a real manifest and store it, since status now reads it back.
+        let chunk_bytes = b"the one data chunk";
+        let chunk_cid = Cid::from_bytes(chunk_bytes, Codec::Chunk);
+        let manifest = monoce_common::Manifest {
+            object_type: monoce_common::manifest::ObjectType::File,
+            object_size: chunk_bytes.len() as u64,
+            chunk_size: 4 * 1024 * 1024,
+            chunks: vec![monoce_common::manifest::ChunkRef {
+                offset: 0,
+                length: chunk_bytes.len() as u64,
+                chunk_cid: chunk_cid.clone(),
+            }],
+            merkle_root: None,
+            metadata: None,
+        };
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let root = Cid::from_bytes(&manifest_bytes, Codec::Manifest).to_hex();
+
+        let session_id = allocate(
+            &app,
+            &[
+                (chunk_cid.to_hex(), chunk_bytes.len() as u64),
+                (root.clone(), manifest_bytes.len() as u64),
+            ],
+        )
+        .await;
+        {
+            let mut locations = state.chunk_locations.write().await;
+            locations.insert(
+                chunk_cid.to_hex(),
+                vec!["http://127.0.0.1:9001".to_string()],
+            );
+            locations.insert(root.clone(), vec!["http://127.0.0.1:9001".to_string()]);
+        }
+        state
+            .store
+            .write()
+            .await
+            .put(monoce_common::Chunk {
+                cid: Cid::from_bytes(&manifest_bytes, Codec::Manifest),
+                size: manifest_bytes.len() as u64,
+                data: Bytes::from(manifest_bytes.clone()),
+            })
+            .unwrap();
+
+        let response = commit(
+            &app,
+            &session_id,
+            json!({"root_cid": root, "chunk_cids": [chunk_cid.to_hex(), root]}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = json_body(get(&app, &format!("/api/v1/objects/{root}/status")).await).await;
+
+        assert_eq!(body["root_cid"], root);
+        assert_eq!(body["manifest_available"], true);
+        let replicas = body["replicas"].as_array().unwrap();
+        assert_eq!(replicas.len(), 1, "one entry per manifest chunk");
+        assert_eq!(replicas[0]["chunk_cid"], chunk_cid.to_hex());
+        assert_eq!(replicas[0]["status"], "available");
+        assert_eq!(replicas[0]["nodes"], json!(["http://127.0.0.1:9001"]));
     }
 }

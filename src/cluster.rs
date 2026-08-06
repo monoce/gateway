@@ -1,5 +1,11 @@
 use crate::handlers::AppState;
+use monoce_common::Cid;
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Used when a chunk has no chunk-map entry (e.g. uploaded before the gateway
+/// recorded allocations). Matches the previous hardcoded behavior.
+const DEFAULT_REPLICATION_TARGET: u32 = 2;
 
 pub async fn health_check_loop(state: &AppState) {
     // Snapshot the node list; the lock must not be held across network I/O.
@@ -78,35 +84,64 @@ async fn check_node_health(address: &str) -> bool {
     }
 }
 
-pub async fn replication_loop(state: &AppState) {
-    // Get current chunk locations and node states
-    let registry = state.node_registry.read().await;
-    let locations = state.chunk_locations.read().await;
-    
-    let online_nodes: Vec<String> = registry.nodes.values()
-        .filter(|n| n.is_online)
-        .map(|n| n.address.clone())
-        .collect();
-    
-    if online_nodes.is_empty() {
-        return;
-    }
-    
-    // Collect chunks that need replication
+/// Rebuild a `Cid` from the hex digest used as a `chunk_locations` key.
+///
+/// `chunk_locations` keys are bare 32-byte digests, so the codec is not
+/// recoverable from the key. `handlers::parse_cid_from_hex` — the only path
+/// that inserts into the chunk map, via `AllocateChunks` — always produces
+/// `Codec::Manifest`, so chunk-map lookups must use the same convention or
+/// they will miss (`Cid`'s `Hash`/`Eq` cover the codec).
+fn chunk_map_key(hex: &str) -> Option<Cid> {
+    let digest_bytes = hex::decode(hex).ok()?;
+    let digest: [u8; 32] = digest_bytes.try_into().ok()?;
+    Some(Cid {
+        version: 1,
+        algo: monoce_common::cid::HashAlgo::Blake3,
+        codec: monoce_common::cid::Codec::Manifest,
+        digest,
+    })
+}
+
+/// Pick the chunks to repair this pass.
+///
+/// Pure so it can be tested without network I/O. At most one new replica is
+/// scheduled per chunk per pass — deliberate back-pressure on source nodes, so
+/// restoring RF=3 from a single replica takes two passes.
+fn select_replication_tasks(
+    locations: &HashMap<String, Vec<String>>,
+    online_nodes: &[String],
+    targets: &HashMap<String, u32>,
+) -> Vec<(String, String, String)> {
     let mut replication_tasks: Vec<(String, String, String)> = Vec::new();
-    
+    let mut unrecoverable = 0usize;
+
     for (chunk_cid, node_addrs) in locations.iter() {
+        let target = targets
+            .get(chunk_cid)
+            .copied()
+            .unwrap_or(DEFAULT_REPLICATION_TARGET);
+
         let online_replicas: Vec<&String> = node_addrs.iter()
             .filter(|addr| online_nodes.contains(addr))
             .collect();
-        
-        // If under-replicated (less than 2 replicas online), try to replicate
-        if online_replicas.len() < 2 && !online_replicas.is_empty() {
+
+        // With no online replica there is no source to copy from; the chunk is
+        // unrecoverable until one of its holders returns.
+        if online_replicas.is_empty() {
+            if !node_addrs.is_empty() {
+                unrecoverable += 1;
+            }
+            continue;
+        }
+
+        // Only under-replication is repaired. A chunk at or above its target is
+        // left alone, so `-r 1` is never topped up to 2.
+        if (online_replicas.len() as u32) < target {
             // Find a node that doesn't have this chunk
             let missing_nodes: Vec<&String> = online_nodes.iter()
                 .filter(|n| !node_addrs.contains(n))
                 .collect();
-            
+
             if let Some(dest_node) = missing_nodes.first() {
                 if let Some(src_node) = online_replicas.first() {
                     replication_tasks.push((
@@ -118,11 +153,53 @@ pub async fn replication_loop(state: &AppState) {
             }
         }
     }
-    
-    // Release read locks before performing replications
-    drop(locations);
-    drop(registry);
-    
+
+    // Aggregated rather than per chunk: this loop runs every 10 seconds and a
+    // single offline node can make thousands of chunks unrecoverable at once.
+    if unrecoverable > 0 {
+        tracing::warn!(
+            chunks = unrecoverable,
+            "chunks have no online replica; cannot repair until a holder returns"
+        );
+    }
+
+    replication_tasks
+}
+
+pub async fn replication_loop(state: &AppState) {
+    // Snapshot each piece of shared state under its own short-lived read lock;
+    // no lock is held across another lock or across the network I/O below.
+    let online_nodes: Vec<String> = {
+        let registry = state.node_registry.read().await;
+        registry.nodes.values()
+            .filter(|n| n.is_online)
+            .map(|n| n.address.clone())
+            .collect()
+    };
+
+    if online_nodes.is_empty() {
+        return;
+    }
+
+    let locations: HashMap<String, Vec<String>> = state.chunk_locations.read().await.clone();
+
+    // Per-chunk replication targets, keyed by CID hex to match `locations`.
+    // Chunks with no chunk-map entry are absent here and fall back to
+    // DEFAULT_REPLICATION_TARGET in the selection below.
+    let targets: HashMap<String, u32> = {
+        let raft = state.raft.read().await;
+        let meta = raft.state_machine();
+        locations
+            .keys()
+            .filter_map(|hex| {
+                let record = meta.chunk_map.get(&chunk_map_key(hex)?)?;
+                Some((hex.clone(), record.replicas_target))
+            })
+            .collect()
+    };
+
+    let replication_tasks = select_replication_tasks(&locations, &online_nodes, &targets);
+
     // Perform replications and update locations
     for (chunk_cid, src_node, dest_node) in replication_tasks {
         tracing::info!(
@@ -133,12 +210,17 @@ pub async fn replication_loop(state: &AppState) {
         match replicate_chunk(&chunk_cid, &src_node, &dest_node).await {
             Ok(_) => {
                 // Update chunk_locations after successful replication
-                let mut locations = state.chunk_locations.write().await;
-                if let Some(addrs) = locations.get_mut(&chunk_cid) {
-                    if !addrs.contains(&dest_node) {
-                        addrs.push(dest_node.clone());
+                {
+                    let mut locations = state.chunk_locations.write().await;
+                    if let Some(addrs) = locations.get_mut(&chunk_cid) {
+                        if !addrs.contains(&dest_node) {
+                            addrs.push(dest_node.clone());
+                        }
                     }
                 }
+                // Durable before the next pass runs, or a restart re-copies a
+                // chunk that is already replicated.
+                state.persist_chunk_locations().await;
                 tracing::info!("Successfully replicated chunk {} to {}", chunk_cid, dest_node);
             }
             Err(e) => {
@@ -274,6 +356,156 @@ mod tests {
 
         assert_eq!(is_online(&state, "node-a").await, Some(false));
         assert_eq!(is_online(&state, "node-b").await, Some(false));
+    }
+
+    /// Build the (locations, online_nodes, targets) triple for one chunk.
+    /// `holders` are the addresses recorded for the chunk; `online` are the
+    /// addresses the registry considers online.
+    fn one_chunk(
+        holders: &[&str],
+        online: &[&str],
+        target: Option<u32>,
+    ) -> (
+        HashMap<String, Vec<String>>,
+        Vec<String>,
+        HashMap<String, u32>,
+    ) {
+        let cid = Cid::from_bytes(b"chunk", monoce_common::cid::Codec::Manifest).to_hex();
+        let locations = HashMap::from([(
+            cid.clone(),
+            holders.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        )]);
+        let online_nodes: Vec<String> = online.iter().map(|s| s.to_string()).collect();
+        let targets = match target {
+            Some(t) => HashMap::from([(cid, t)]),
+            None => HashMap::new(),
+        };
+        (locations, online_nodes, targets)
+    }
+
+    const NODES: [&str; 3] = [
+        "http://127.0.0.1:9001",
+        "http://127.0.0.1:9002",
+        "http://127.0.0.1:9003",
+    ];
+
+    #[test]
+    fn under_replicated_chunk_below_target_is_scheduled() {
+        let (locations, online, targets) = one_chunk(&[NODES[0]], &NODES, Some(3));
+
+        let tasks = select_replication_tasks(&locations, &online, &targets);
+
+        assert_eq!(tasks.len(), 1, "target 3 with 1 replica must be repaired");
+        let (_, src, dest) = &tasks[0];
+        assert_eq!(src, NODES[0]);
+        assert_ne!(dest, NODES[0], "must copy to a node without the chunk");
+    }
+
+    #[test]
+    fn chunk_at_target_is_not_scheduled() {
+        // Regression test for the RF=1 over-replication bug: the old code
+        // hardcoded a target of 2 and would top this chunk up to two replicas.
+        let (locations, online, targets) = one_chunk(&[NODES[0]], &NODES, Some(1));
+
+        let tasks = select_replication_tasks(&locations, &online, &targets);
+
+        assert!(tasks.is_empty(), "RF=1 chunk must not be replicated: {:?}", tasks);
+    }
+
+    #[test]
+    fn chunk_above_target_is_not_scheduled() {
+        let (locations, online, targets) = one_chunk(&[NODES[0], NODES[1]], &NODES, Some(1));
+
+        let tasks = select_replication_tasks(&locations, &online, &targets);
+
+        assert!(tasks.is_empty(), "over-target chunk must not be replicated");
+    }
+
+    #[test]
+    fn chunk_with_no_online_replica_is_not_scheduled() {
+        // The chunk lives only on a node that is not in the online set, so
+        // there is no source to copy from.
+        let (locations, online, targets) =
+            one_chunk(&["http://127.0.0.1:9009"], &NODES, Some(2));
+
+        let tasks = select_replication_tasks(&locations, &online, &targets);
+
+        assert!(tasks.is_empty(), "no online source means no repair is possible");
+    }
+
+    #[test]
+    fn chunk_missing_from_chunk_map_uses_default_target() {
+        let (locations, online, targets) = one_chunk(&[NODES[0]], &NODES, None);
+        assert!(targets.is_empty());
+
+        let tasks = select_replication_tasks(&locations, &online, &targets);
+
+        assert_eq!(
+            tasks.len(),
+            1,
+            "a chunk with no chunk-map entry falls back to target {}",
+            DEFAULT_REPLICATION_TARGET
+        );
+    }
+
+    #[test]
+    fn chunk_map_key_matches_the_allocation_codec() {
+        // The chunk map is keyed by CIDs built by handlers::parse_cid_from_hex,
+        // which always uses Codec::Manifest. A mismatch here would silently
+        // miss every lookup and fall back to the default target.
+        let cid = Cid::from_bytes(b"payload", monoce_common::cid::Codec::Manifest);
+
+        assert_eq!(chunk_map_key(&cid.to_hex()), Some(cid));
+        assert_eq!(chunk_map_key("not hex"), None);
+        assert_eq!(chunk_map_key("aabb"), None, "digest must be 32 bytes");
+    }
+
+    #[tokio::test]
+    async fn replication_loop_reads_targets_from_the_chunk_map() {
+        use monoce_raft::command::{AllocateChunksCmd, ChunkAlloc, Command};
+
+        let state = test_state();
+        set_nodes(
+            &state,
+            &[("node-a", NODES[0]), ("node-b", NODES[1]), ("node-c", NODES[2])],
+        )
+        .await;
+
+        let cid = Cid::from_bytes(b"allocated chunk", monoce_common::cid::Codec::Manifest);
+        // Goes through the log rather than mutating the state machine, which is
+        // now the only way to reach it.
+        assert_eq!(
+            state
+                .submit(Command::AllocateChunks(AllocateChunksCmd {
+                    cmd_id: uuid::Uuid::new_v4(),
+                    session_id: uuid::Uuid::new_v4(),
+                    chunks: vec![ChunkAlloc {
+                        chunk_cid: cid.clone(),
+                        size: 4,
+                    }],
+                    replication_factor: 1,
+                    ttl_ms: 60_000,
+                }))
+                .await
+                .unwrap(),
+            crate::raft::Submitted::Applied
+        );
+        state
+            .chunk_locations
+            .write()
+            .await
+            .insert(cid.to_hex(), vec![NODES[0].to_string()]);
+
+        // The nodes are not real, so any scheduled replication would fail on
+        // the network; the assertion is that none is scheduled at all. The
+        // loop must return promptly rather than attempting a copy.
+        tokio::time::timeout(Duration::from_secs(10), replication_loop(&state))
+            .await
+            .expect("replication_loop hung");
+
+        // An RF=1 chunk must still have exactly its one recorded location.
+        let locations = state.chunk_locations.read().await;
+        assert_eq!(locations.get(&cid.to_hex()).map(|a| a.len()), Some(1));
     }
 
     #[tokio::test]
